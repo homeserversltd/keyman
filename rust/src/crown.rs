@@ -1459,6 +1459,45 @@ fn path_same(left: &Device, right: &Device) -> bool {
     left.rdev == right.rdev
 }
 
+struct CreateKeyPasswords<'a> {
+    vault: Option<&'a str>,
+    devices: Option<&'a Map<String, Value>>,
+}
+
+impl<'a> CreateKeyPasswords<'a> {
+    fn from_document(object: &'a Map<String, Value>, target: &str) -> Result<Self, &'static str> {
+        let vault = if matches!(target, "vault" | "both") {
+            let password = object
+                .get("old_vault_password")
+                .ok_or("keyman-current-password-required")?
+                .as_str()
+                .ok_or("keyman-vault-password-invalid")?;
+            if password.is_empty() {
+                return Err("keyman-current-password-required");
+            }
+            validate_secret(password, "keyman-vault-password-invalid")?;
+            Some(password)
+        } else {
+            None
+        };
+
+        let devices = if matches!(target, "external" | "both") {
+            let passwords = object
+                .get("old_device_passwords")
+                .and_then(Value::as_object)
+                .ok_or("keyman-current-password-required")?;
+            for password in passwords.values() {
+                let password = password.as_str().ok_or("keyman-device-password-invalid")?;
+                validate_secret(password, "keyman-device-password-invalid")?;
+            }
+            Some(passwords)
+        } else {
+            None
+        };
+        Ok(Self { vault, devices })
+    }
+}
+
 fn create_key(args: &[String]) -> Value {
     let document = match read_secret_document() {
         Ok(document) => document,
@@ -1480,11 +1519,35 @@ fn create_key(args: &[String]) -> Value {
         Ok(parsed) => parsed,
         Err(signal) => return failure_receipt("create-key", planned, false, signal, json!({})),
     };
+    let current = match CreateKeyPasswords::from_document(object, &target) {
+        Ok(current) => current,
+        Err(signal) => return failure_receipt("create-key", planned, false, signal, json!({})),
+    };
     let paths = match paths() {
         Ok(paths) => paths,
         Err(signal) => return failure_receipt("create-key", planned, false, signal, json!({})),
     };
-    create_key_operation(&paths, &target, strategy, &password, planned)
+    create_key_operation(&paths, &target, strategy, &password, current, planned)
+}
+
+fn verify_create_key_password(
+    device: &Device,
+    password: &str,
+    invalid_signal: &'static str,
+    planned: bool,
+) -> Result<(), Value> {
+    let signal = match test_passphrase(device, password.as_bytes(), None) {
+        Ok(true) => return Ok(()),
+        Ok(false) => invalid_signal,
+        Err(signal) => signal,
+    };
+    Err(failure_receipt(
+        "create-key",
+        planned,
+        false,
+        signal,
+        json!({ "device": device.logical }),
+    ))
 }
 
 fn create_key_operation(
@@ -1492,211 +1555,186 @@ fn create_key_operation(
     target: &str,
     strategy: Strategy,
     new_password: &str,
+    current: CreateKeyPasswords<'_>,
     planned: bool,
 ) -> Value {
-    let wants_vault = matches!(target, "vault" | "both");
-    let wants_external = matches!(target, "external" | "both");
     let mut details = Map::new();
-    let mut outcomes = Vec::new();
-    let mut changed = false;
-    let mut first_signal = None;
-    let previous_nas = if wants_external {
-        Some(nas_key_password(paths))
-    } else {
-        None
-    };
-    let birth = if wants_vault {
-        match read_birth_key(paths) {
-            Ok(key) => Some(key),
+    let vault = if let Some(password) = current.vault {
+        let device = match vault_backing(paths) {
+            Ok(device) => device,
             Err(signal) => {
-                first_signal = Some(signal);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let vault = if wants_vault {
-        match vault_backing(paths) {
-            Ok(device) => Some(device),
-            Err(signal) => {
-                first_signal.get_or_insert(signal);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let birth_file = wants_vault.then(|| paths.fixed("root/key/vault-birth.key"));
-    if wants_vault {
-        match (vault.as_ref(), birth.as_ref()) {
-            (Some(device), Some(birth)) => {
-                let outcome = plan_and_apply_device(
-                    device,
-                    "vault",
-                    strategy,
-                    birth.as_slice(),
-                    new_password.as_bytes(),
-                    Some(birth.as_slice()),
-                    birth_file.as_deref(),
-                    birth_file.as_deref(),
-                    true,
+                return failure_receipt(
+                    "create-key",
                     planned,
-                    "keyman-vault-birth-key-invalid",
+                    false,
+                    signal,
+                    json!({ "device": "/dev/mapper/vault" }),
                 );
-                changed |= outcome.changed;
-                if let Some(signal) = outcome.signal {
-                    first_signal.get_or_insert(signal);
-                }
-                outcomes.push(outcome.value);
             }
-            _ => outcomes.push(json!({
-                "device": "/dev/mapper/vault",
-                "role": "vault",
-                "ok": false,
-                "changed": false,
-                "signal": first_signal.unwrap_or("keyman-vault-observation-failed"),
-            })),
+        };
+        if let Err(receipt) =
+            verify_create_key_password(&device, password, "keyman-vault-password-invalid", planned)
+        {
+            return receipt;
         }
-    }
-    let mut nas_key_rewritten = false;
-    let mut nas_key_rewrite_planned = false;
-    if wants_external {
+        Some(device)
+    } else {
+        None
+    };
+
+    let mut verified_external = Vec::new();
+    if let Some(passwords) = current.devices {
         let (mounted, observations, observation_signal) = external_mounts(paths);
-        details.insert("external_mounts".into(), Value::Array(observations.clone()));
+        // An incomplete mount observation cannot establish that all NAS drives were verified.
         if let Some(signal) = observation_signal {
-            first_signal.get_or_insert(signal);
+            return failure_receipt(
+                "create-key",
+                planned,
+                false,
+                signal,
+                json!({ "external_mounts": observations }),
+            );
         }
         let vault_for_skip = vault
             .as_ref()
             .cloned()
             .or_else(|| vault_backing(paths).ok());
-        let vault_target = vault_for_skip.as_ref();
         let mut seen_devices = BTreeSet::new();
-        let eligible: Vec<&MountedExternal> = mounted
-            .iter()
+        let eligible = mounted
+            .into_iter()
             .filter(|item| {
-                !vault_target.is_some_and(|device| path_same(device, &item.backing))
+                !vault_for_skip
+                    .as_ref()
+                    .is_some_and(|device| path_same(device, &item.backing))
                     && item.mount_source.logical != "/dev/mapper/vault"
             })
-            .filter(|item| seen_devices.insert(item.backing.rdev))
-            .collect();
-        for observation in &observations {
-            if observation.get("ok").and_then(Value::as_bool) == Some(false) {
-                outcomes.push(json!({
-                    "device": observation.get("device").cloned().unwrap_or(Value::Null),
-                    "role": observation.get("role").cloned().unwrap_or(Value::Null),
-                    "ok": false,
-                    "changed": false,
-                    "signal": observation.get("signal").cloned().unwrap_or(Value::Null),
-                }));
+            .filter(|item| seen_devices.insert(item.backing.rdev));
+        for item in eligible {
+            let Some(password) = passwords.get(&item.backing.logical).and_then(Value::as_str) else {
+                return failure_receipt(
+                    "create-key",
+                    planned,
+                    false,
+                    "keyman-current-password-required",
+                    json!({ "device": item.backing.logical }),
+                );
+            };
+            if let Err(receipt) = verify_create_key_password(
+                &item.backing,
+                password,
+                "keyman-device-password-invalid",
+                planned,
+            ) {
+                return receipt;
             }
+            verified_external.push((item, password));
         }
-        let previous = previous_nas
-            .as_ref()
-            .expect("external target pre-reads NAS credential")
-            .as_ref()
-            .map_err(|signal| *signal);
-        if eligible.is_empty() {
-            first_signal.get_or_insert("keyman-external-device-not-mounted");
-            details.insert("external_devices".into(), json!([]));
-        } else if let Err(signal) = &previous {
-            first_signal.get_or_insert(*signal);
-            for item in &eligible {
-                outcomes.push(json!({
-                    "device": item.backing.logical,
-                    "role": item.role,
-                    "ok": false,
-                    "changed": false,
-                    "signal": signal,
-                }));
-            }
-        } else {
-            let previous = previous.expect("checked successful previous NAS credential");
-            details.insert(
-                "external_devices".into(),
-                Value::Array(
-                    eligible
-                        .iter()
-                        .map(|item| json!({ "device": item.backing.logical, "role": item.role }))
-                        .collect(),
-                ),
+        if verified_external.is_empty() {
+            return failure_receipt(
+                "create-key",
+                planned,
+                false,
+                "keyman-external-device-not-mounted",
+                json!({ "external_mounts": observations, "external_devices": [] }),
             );
-            if planned {
-                nas_key_rewrite_planned = true;
-                for item in &eligible {
+        }
+        details.insert("external_mounts".into(), Value::Array(observations));
+        details.insert(
+            "external_devices".into(),
+            Value::Array(
+                verified_external
+                    .iter()
+                    .map(|(item, _)| json!({ "device": item.backing.logical, "role": item.role }))
+                    .collect(),
+            ),
+        );
+    }
+
+    // All selected devices have accepted their supplied current passwords. Only now may we apply.
+    let mut outcomes = Vec::new();
+    let mut changed = false;
+    let mut first_signal = None;
+    if let Some(device) = vault.as_ref() {
+        let birth = match read_birth_key(paths) {
+            Ok(key) => key,
+            Err(signal) => {
+                return failure_receipt(
+                    "create-key",
+                    planned,
+                    false,
+                    signal,
+                    json!({ "device": device.logical }),
+                );
+            }
+        };
+        let birth_file = paths.fixed("root/key/vault-birth.key");
+        let outcome = plan_and_apply_device(
+            device,
+            "vault",
+            strategy,
+            birth.as_slice(),
+            new_password.as_bytes(),
+            Some(birth.as_slice()),
+            Some(&birth_file),
+            Some(&birth_file),
+            true,
+            planned,
+            "keyman-vault-birth-key-invalid",
+        );
+        changed |= outcome.changed;
+        first_signal = outcome.signal;
+        outcomes.push(outcome.value);
+    }
+    if !verified_external.is_empty() {
+        let mut nas_key_rewritten = false;
+        let external_password = if planned {
+            Ok(None)
+        } else {
+            native_newkey(paths, "nas", "admin", new_password)
+                .map_err(|_| "keyman-nas-key-write-failed")
+                .and_then(|_| {
+                    nas_key_rewritten = true;
+                    changed = true;
+                    export_nas_password(paths).map(Some)
+                })
+        };
+
+        match external_password {
+            Ok(exported) => {
+                let new = exported
+                    .as_ref()
+                    .map_or(new_password.as_bytes(), |password| password.as_slice());
+                for (item, password) in verified_external {
                     let outcome = plan_and_apply_device(
                         &item.backing,
                         item.role,
                         strategy,
-                        previous.as_slice(),
-                        new_password.as_bytes(),
+                        password.as_bytes(),
+                        new,
                         None,
                         None,
                         None,
                         false,
-                        true,
-                        "keyman-nas-key-invalid",
+                        planned,
+                        "keyman-device-password-invalid",
                     );
+                    changed |= outcome.changed;
                     if let Some(signal) = outcome.signal {
                         first_signal.get_or_insert(signal);
                     }
                     outcomes.push(outcome.value);
                 }
-            } else {
-                match native_newkey(paths, "nas", "admin", new_password) {
-                    Ok(_) => {
-                        nas_key_rewritten = true;
-                        changed = true;
-                        match export_nas_password(paths) {
-                            Ok(exported) => {
-                                for item in &eligible {
-                                    let outcome = plan_and_apply_device(
-                                        &item.backing,
-                                        item.role,
-                                        strategy,
-                                        previous.as_slice(),
-                                        &exported,
-                                        None,
-                                        None,
-                                        None,
-                                        false,
-                                        false,
-                                        "keyman-nas-key-invalid",
-                                    );
-                                    changed |= outcome.changed;
-                                    if let Some(signal) = outcome.signal {
-                                        first_signal.get_or_insert(signal);
-                                    }
-                                    outcomes.push(outcome.value);
-                                }
-                            }
-                            Err(signal) => {
-                                first_signal.get_or_insert(signal);
-                                for item in &eligible {
-                                    outcomes.push(json!({
-                                        "device": item.backing.logical,
-                                        "role": item.role,
-                                        "ok": false,
-                                        "changed": false,
-                                        "signal": signal,
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        first_signal.get_or_insert("keyman-nas-key-write-failed");
-                        for item in &eligible {
-                            outcomes.push(json!({
-                                "device": item.backing.logical,
-                                "role": item.role,
-                                "ok": false,
-                                "changed": false,
-                                "signal": "keyman-nas-key-write-failed",
-                            }));
-                        }
-                    }
+            }
+            Err(signal) => {
+                first_signal.get_or_insert(signal);
+                for (item, _) in verified_external {
+                    outcomes.push(json!({
+                        "device": item.backing.logical,
+                        "role": item.role,
+                        "ok": false,
+                        "changed": false,
+                        "signal": signal,
+                    }));
                 }
             }
         }
@@ -1704,10 +1742,7 @@ fn create_key_operation(
             .iter()
             .any(|outcome| outcome.get("ok").and_then(Value::as_bool) == Some(false));
         details.insert("nas_key_rewritten".into(), Value::Bool(nas_key_rewritten));
-        details.insert(
-            "nas_key_rewrite_planned".into(),
-            Value::Bool(nas_key_rewrite_planned),
-        );
+        details.insert("nas_key_rewrite_planned".into(), Value::Bool(planned));
         if nas_key_rewritten {
             details.insert("partial_success".into(), Value::Bool(device_failed));
         }
