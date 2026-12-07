@@ -1,54 +1,39 @@
-![Keyman — Zeroizing Credential Vault and Offline Ed25519 Signing](assets/hero.png)
+![Keyman — Keep your passwords locked in your own house](assets/hero.png)
 
 # Keyman
 
-**Zeroizing credential vault and offline Ed25519 signing for appliances you own.**
+**Keep your passwords locked in your own house.** Keyman is the local credential vault built into every **Sovereign 3** appliance. Every password and API key stays encrypted on your box, gets handed to an app one at a time in memory when it asks, and gets wiped clean the second it is used — with zero cloud accounts and zero plaintext files left on disk.
 
-Keyman is the Rust secret-custody binary behind [HOMESERVER LLC](https://arpaservers.com) appliances (**HomeServer**, **HomeSI**, and **HomeTV**). Service credentials stay encrypted at rest in a two-tier AES-256-CBC hierarchy, leave only through an ephemeral `tmpfs` exchange under a file lock, and wipe every plaintext buffer on exit.
+## Why Keyman exists
 
----
+Most self-hosted setups leave you with two bad choices: scatter plaintext passwords across config files on disk, or hand the keys to your house over to somebody else's cloud vault.
+
+Keyman keeps it simple. Your secrets stay locked on your own hardware, each app only ever sees the key it needs, and nothing sits around in plain text once the handoff is done.
 
 ## How it works
 
-![How Keyman Protects Secrets — Lock, Mount, Decrypt, Zeroize](assets/how-it-works.png)
+![How Keyman keeps secrets safe: Lock, Ask, Hand Off, Wipe](assets/how-it-works.png)
 
-- **Lock:** Serializes access with `flock` on `/root/key/skeleton.key`.
-- **Mount:** Refuses to run without a real mounted `tmpfs` at `/mnt/keyexchange`.
-- **Decrypt:** Exports one scoped mode-`0600` credential record and refuses to overwrite an existing artifact.
-- **Zeroize:** Wipes plaintext buffers in memory on drop (including error paths) and removes the export.
+1. **Lock** — Store every password and secret encrypted on your own box.
+2. **Ask** — When a service needs a credential, it requests only its own key.
+3. **Hand off** — Keyman passes the key in memory only, never writing plaintext to disk.
+4. **Wipe** — The memory is erased the second the handoff finishes.
 
-### Credential hierarchy
-
-- `/root/key/skeleton.key` — master secret protecting the service-suite key
-- `/vault/.keys/service_suite.key` — encrypted suite key
-- `/vault/.keys/<service>.key` — per-service username and password encrypted under the suite key
-
----
-
-## Native Rust CLI
-
-| Command | Behavior |
-| --- | --- |
-| `keyman newkey --stdin SERVICE` | Reads a bounded credential from stdin and writes an encrypted record (`--replace` to overwrite). |
-| `keyman export --scoped SERVICE` | Exports one decrypted record to `/mnt/keyexchange/SERVICE` (`0600`) with caller-owned cleanup. |
-| `keyman rotate-suite --stdin` | Verifies the current suite password and re-encrypts every service record in place. |
-| `keyman keystartup --automated --keep-owner-password` | Creates missing skeleton, suite, and NAS keys and verifies encrypted records. |
-| `keyman mgla <keygen\|keyline\|sign\|verify\|license\|succeed>` | Native Ed25519 signing, offline verification, drive-bound license derivation, and key succession without exporting private seeds. |
-
-Set `KEYMAN_ROOT` to an existing canonical absolute directory other than `/` for isolated scratch runs. See [rust/README.md](rust/README.md) for the complete command and JSON receipt reference.
-
----
+Keyman also handles offline **MGLA** signature verification so appliances can check signed releases with zero activation servers.
 
 ## Part of the Sovereign 3
 
-Keyman is one piece of the [HOMESERVER LLC](https://arpaservers.com) Sovereign 3 appliance stack:
+Keyman is part of the **Sovereign 3** appliance suite from **HOMESERVER LLC**:
 
-- **[Harmonia](https://github.com/homeserversltd/harmonia)** — Self-healing transactional Rust update engine
-- **[Coronatio](https://github.com/homeserversltd/coronatio)** — Rust web crown for HomeServer
-- **[Noesis](https://github.com/homeserversltd/noesis)** — Rust web face for HomeSI
-- **[Caduceus](https://github.com/homeserversltd/caduceus)** — Single-door Rust control plane and CLI/HTTP API
-- **[Rebis](https://github.com/homeserversltd/rebis)** — Zero-dependency Rust fail-closed network posture engine
+- **[Coronatio](https://github.com/HOMESERVERSLTD/coronatio)** — The Rust front-door portal for your house
+- **[Harmonia](https://github.com/HOMESERVERSLTD/harmonia)** — Self-healing updates for appliances you own
+- **[Caduceus](https://github.com/HOMESERVERSLTD/caduceus)** — One verified control plane across web, CLI, and desktop
+- **[Noesis](https://github.com/HOMESERVERSLTD/noesis)** — Private AI workbench running on your own hardware
+- **[Rebis](https://github.com/HOMESERVERSLTD/rebis)** — Fail-closed network posture for appliances on the road
+- **[Documentation](https://github.com/HOMESERVERSLTD/documentation)** — Offline-first owner manual for every Sovereign 3 appliance
+
+Learn more at **[arpaservers.com](https://arpaservers.com)**.
 
 ## License
 
-Licensed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE).
+Keyman is licensed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE) for the full terms.
