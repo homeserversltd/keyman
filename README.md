@@ -190,8 +190,6 @@ The Python installer emits redacted JSON receipts and avoids writing deploy secr
 - **Manual run on dev / unknown system:** Use `KEYMAN_MANUAL=1` so the legacy script only creates a skeleton key and keys, with warnings that the full flow sets owner and /deploy.
 - **Full legacy flow** sets the **owner** admin account secret and writes the deploy secret file; it does **not** set the root account. Root is unchanged.
 
-For other keyman commands (exportkey, deletekey, change_service_suite_key, LUKS/Transmission), see the Keyman component skill (`.cursor/skills/homeserver-components-keyman/SKILL.md`).
-
 # Keyman credential management
 
 Keyman keeps a skeleton key, a service-suite key, and per-service encrypted
@@ -261,27 +259,26 @@ A complete repeat verifies keys and the owner password without rewriting keys,
 the password hash or an already-correct deploy file. No legacy script, C
 helper, OpenSSL executable or Python installer is invoked.
 
-For a lab debug birth that must preserve the existing owner password, use
-`keyman keystartup --automated --keep-owner-password`. The explicit
-`--keep-owner-password` flag skips only the owner-password step and the
+To initialize or verify the key hierarchy while preserving the existing owner
+password, pass `keyman keystartup --automated --keep-owner-password`. The
+`--keep-owner-password` flag skips only the owner-password update and the
 `/deploy/password.txt` write; missing keys are still created, both encrypted
 records are still verified, and exchange cleanup still runs. The receipt
 reports `owner_password_skipped_flag=true`, `owner_password_set=false`,
 `owner_password_verified=false` and `deploy_file_written=false`; `verified=true`
 does not claim owner-password verification in this mode. The flag does not set
-any lab password, imply a debug birth, or replace the automation opt-in:
-`--keep-owner-password` alone still refuses and warns without changing anything.
-The birth caller must select it explicitly on its debug path.
+any password or replace the automation opt-in: `--keep-owner-password` alone
+still refuses and warns without changing anything.
 
-For isolated proof, `KEYMAN_ROOT` must name an existing canonical absolute
-non-root directory. Keys, account-file lookups, exchange and deploy paths are
-resolved beneath it. Without `--keep-owner-password`, the owner-password payload
-is prepared but `chpasswd` and shadow verification are deliberately skipped:
-receipts explicitly report
+For isolated scratch runs, `KEYMAN_ROOT` must name an existing canonical
+absolute non-root directory. Keys, account-file lookups, exchange and deploy
+paths are resolved beneath it. Without `--keep-owner-password`, the
+owner-password payload is prepared but `chpasswd` and shadow verification are
+deliberately skipped: receipts explicitly report
 `owner_password_skipped_rooted=true`, `owner_password_set=false` and
 `owner_password_verified=false`. `verified=true` establishes the scratch key
-records and exchange cleanup, not a live credential proof. Live verification
-belongs to an admitted test-arbiter birth. Every invocation returns one JSON
+records and exchange cleanup, not a live credential check; owner-password
+verification runs only against a live root. Every invocation returns one JSON
 object with creation, password, deploy-write, verification and failure fields,
 never secret bytes or secret digests. No receipt is persisted by the verb.
 
