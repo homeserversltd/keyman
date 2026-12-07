@@ -1,6 +1,8 @@
-# Native Rust Keyman crown verbs
+# Keyman Rust CLI
 
-These additions to the Rust `keyman` binary keep the older v1 verbs intact and add native crown operations plus bounded stdin/scoped vault doors. The existing Caduceus staff caller at `sbin/caduceus_staff/keyman.py` remains an OPEN integration dependency; this change does not alter that caller or its wire format. The preserved shell/C field tools are not invoked by the new Rust installer or MGLA technology.
+The Rust `keyman` command manages service credentials, encrypted-volume keys,
+and MGLA attestations. Use standard input for secrets rather than command
+arguments.
 
 ## Native vault verbs
 
@@ -36,6 +38,8 @@ and `new_password`. It validates and zeroizes the document, checks the current
 suite password before mutation, and emits a secret-free native receipt. The
 existing argv rotation forms remain unchanged.
 
+## MGLA signatures and licenses
+
 Rust `keyman mgla` implements `keygen SERVICE`, `keyline SERVICE`,
 `sign SERVICE`, `verify`, `license`, and `succeed OLD NEW` natively. It never starts
 Python or exports a seed. Credentials remain `username="mgla"` and a
@@ -54,7 +58,7 @@ deed line to stderr; no body, seed or signature is logged. `keyline` and
 
 `verify` needs neither a vault nor root. Stdin is a public MGLA-KEY1 line
 followed by one or more attestation lines. It prints VALID, INVALID with a
-reason, or UNKNOWN for other MGLA-family formats, as the white paper requires.
+reason, or UNKNOWN for other MGLA-family formats.
 Surrounding whitespace and NUL padding are ignored only by verification.
 Verification streams bounded records (64 KiB each); an oversized record is
 INVALID and does not prevent judging subsequent records. Exit is nonzero
@@ -84,20 +88,9 @@ with actual LF separators and no final LF. The identity is literal input
 without its LF record delimiter; padding ignored during verification is not
 stripped from the hash. One bounded metadata deed goes to stderr, naming
 `board_serial_present` but never the UUID, serial, identity or license.
-Nothing is written to disk; there is no log file, receipt or state. This
-derives a drive-bound license, not a birth or a persisted stamp.
+This derives a drive-bound license without writing anything to disk.
 
-The preserved direct Python MGLA entry may resolve the
-installed `runtime_dir/keyman` binary. A missing binary is refused as
-`keyman-rust-binary-missing`; there is no shell or C fallback. The Python
-installer builds with `Makefile.rust`, directs output to
-`rust/target/keyman-x86_64`, installs the executable as `runtime_dir/keyman`,
-and excludes Rust target/cache directories from runtime copying. Its
-`--no-build-crypto` compatibility flag requires an existing runtime binary.
-Caduceus seed uses the installer's in-process encrypted-key writer, not a
-`newkey` command; OpenSSL receives the actual passphrase through stdin.
-
-## Invocation and input
+## Device and account commands
 
 ```text
 keyman key-status [--device /dev/path]
@@ -106,7 +99,7 @@ keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|f
 keyman admin-password
 ```
 
-`key-status` takes no secret input. The crown mutation verbs read exactly one JSON object from stdin; passwords are never command-line arguments. Inputs reject empty values, NUL, CR, newline, double quote, or values longer than 511 bytes to preserve Keyman’s existing quoted credential-file format. Unknown JSON fields are ignored and zeroized with the parsed document. The optional `planned` field defaults to false when absent or null; a non-boolean non-null value is refused. Illustrative payload shapes use placeholders only and are not runnable credentials:
+`key-status` takes no secret input. The other commands in this section read exactly one JSON object from stdin, not passwords from command-line arguments. Inputs reject empty values, NUL, CR, newline, double quote, or values longer than 511 bytes to preserve Keyman’s existing quoted credential-file format. Unknown JSON fields are ignored and zeroized with the parsed document. The optional `planned` field defaults to false when absent or null; a non-boolean non-null value is refused. Illustrative payload shapes use placeholders only and are not runnable credentials:
 
 ```json
 {"password":"<new password>","old_vault_password":"<current vault password>","old_device_passwords":{"/dev/nas-device":"<current drive password>"},"planned":true}
@@ -116,24 +109,24 @@ keyman admin-password
 
 For `create-key`, send `old_vault_password` for `vault` or `both`, and `old_device_passwords` for `external` or `both`. Use each eligible mounted NAS drive's logical backing `/dev/...` path (the `device` in `key-status` for that drive) as its map key. Apply and planned requests verify the current passwords for all selected devices before any slot change or `nas.key` rewrite. A missing password refuses `keyman-current-password-required`; an invalid vault or drive password refuses `keyman-vault-password-invalid` or `keyman-device-password-invalid`, respectively. A missing or unaccepted password for a discovered drive names that drive in `details.device`.
 
-Each crown verb emits one JSON object with `ok`, `operation`, `planned`, `changed`, `details`, and `firstMissingSignal`. Failures return nonzero and use the same secret-free receipt shape. Device operations report per-device plans, before/after slot state, partial changes, and the first failure signal. An incomplete NAS mount observation refuses create-key before any change. After verification, an external apply rewrites `nas.key` once, exports it once through the ephemeral exchange, and attempts each eligible device. Planned mode reports the NAS rewrite as planned and each device's exact plan without writing. A successful key-file rewrite is reported as `nas_key_rewritten: true` even if a later device fails, with `partial_success: true` when any device fails. `key-status` is read-only and leaves no disk receipt or status log.
+Each command emits one JSON object with `ok`, `operation`, `planned`, `changed`, `details`, and `firstMissingSignal`. Failures return nonzero and use the same secret-free receipt shape. Device operations report per-device plans, before/after slot state, partial changes, and the first failure signal. An incomplete NAS mount observation refuses create-key before any change. After verification, an external apply rewrites `nas.key` once, exports it once through the ephemeral exchange, and attempts each eligible device. Planned mode reports the NAS rewrite as planned and each device's exact plan without writing. A successful key-file rewrite is reported as `nas_key_rewritten: true` even if a later device fails, with `partial_success: true` when any device fails. `key-status` is read-only and leaves no disk receipt or status log.
 
 ## Slot rules
 
-- The vault birth credential is read only from `root/key/vault-birth.key` (or `/root/key/vault-birth.key` when unrooted). Crown vault operations verify it authenticates LUKS slot 1 before planning or mutation, use that fixed key-file path for vault current-auth mutations, and verify slot 1 still opens afterward. Slot 1 is never replaced or killed.
-- `safe_rotation` uses slot 2 when slot 1 is occupied; otherwise it uses slot 1. On the vault, slot 1 is occupied by the verified birth credential, so the operation adds or replaces slot 2.
-- `replace_primary` installs the new credential in slot 0, verifies that exact slot opens with the new credential, then removes other enabled slots while preserving slot 1. If the current credential does not authenticate the target slot, replacement is a guarded kill-target/add-target sequence only when another enabled slot still accepts the current credential; otherwise it refuses without removing the target. It never removes the last usable credential during the transition.
+- Vault key changes require the dedicated key file to authenticate LUKS slot 1 before planning or changing any slots. They preserve slot 1 and verify it again after a change.
+- `safe_rotation` uses slot 2 when slot 1 is occupied; otherwise it uses slot 1. On the vault, the required slot 1 credential means the operation targets slot 2.
+- `replace_primary` sets the new credential in slot 0, verifies that exact slot opens with the new credential, then removes other enabled slots while preserving slot 1. If the current credential does not authenticate the target slot, replacement is a guarded kill-target/add-target sequence only when another enabled slot still accepts the current credential; otherwise it refuses without removing the target. It never removes the last usable credential during the transition.
 - `flexible_addition` adds to the lowest free slot. If none is available, the receipt signal is `keyman-device-slots-full`.
 - External-volume changes also preserve an occupied slot 1. `update-key` first tests `current_password` from stdin against the requested device (so an invalid password is reported before a missing `nas.key`), then obtains the replacement NAS credential by decrypting `nas.key` in process.
 
-`create-key --target external|both` reads the previous `nas.key` password before replacing that key through the existing native `newkey` operation. After the write it exports the new NAS credential in process through a locked, one-operation tmpfs exchange: flock the skeleton-key file, create the 0700 exchange directory, mount tmpfs, export/read the key, zero and unlink the export, unmount, remove the directory, then close the lock. No exchange is created for a planned request, and crown export does not launch the legacy delayed-cleanup child.
+For an apply with `--target external` or `--target both`, `create-key` exports the new NAS credential in process through a locked, one-operation tmpfs exchange. It locks the skeleton-key file, creates the exchange directory with mode `0700`, mounts tmpfs, exports and reads the key, clears and unlinks the export, unmounts and removes the directory, then releases the lock. No exchange is created for a planned request, and this export does not launch the delayed-cleanup child.
 
-`admin-password` compares `old_password` in process with the service-suite credential, then rewraps every `vault/.keys/*.key` except `service_suite.key` using the existing AES/PBKDF2 primitives. The plaintext of `caduceus.key` is preserved. It updates only the Unix `owner` password and, when `smbpasswd` exists, the Samba `owner` password. Planned and apply receipts include an ordered, secret-free `details.steps` list naming each rewrapped service (never its value), the suite rewrite, owner password action, Samba presence/result, eligible service restarts or rooted-isolation skips, and rollback outcomes. If `chpasswd` fails, original encrypted key bytes are restored from in-memory buffers; incomplete rollback is reported. Restart failures for installed `ssh.service`, `sshd.service`, or `smbd.service` are reported but are not password-update failures. ROOT credentials, PINs, appliance config, PAM files, and human identity keys are outside this operation.
+`admin-password` compares `old_password` in process with the service-suite credential, then re-encrypts the service records without changing their contents and rewrites `service_suite.key`. It updates only the Unix `owner` password and, when `smbpasswd` exists, the Samba `owner` password. Planned and apply receipts include an ordered, secret-free `details.steps` list naming each rewrapped service (never its value), the suite rewrite, owner password action, Samba presence/result, eligible service restarts or rooted-isolation skips, and rollback outcomes. If `chpasswd` fails, original encrypted key bytes are restored from in-memory buffers; incomplete rollback is reported. Restart failures for `ssh.service`, `sshd.service`, or `smbd.service` are reported but are not password-update failures. Root credentials, PINs, PAM files, and human identity keys are outside this operation.
 
-## Rooted fixture use
+## Scratch root
 
-`KEYMAN_ROOT=<fixture>` roots Keyman files, device nodes, and account updates. An explicit `KEYMAN_ROOT=/` is refused to prevent fixture escape. Rooted device arguments still use logical `/dev/...` paths, but canonicalize and validate that they resolve to block devices under `<fixture>/dev`. Rooted `chpasswd` uses fixed `--prefix <fixture> --crypt-method SHA512`; the fixture must contain an `owner` account in its passwd/shadow files. If rooted Samba is installed, `<fixture>/etc/samba/smb.conf` must exist as a regular file and is passed using fixed `-c`; the fixture config must direct passdb storage into that fixture. Rooted operations never call the host systemd bus; restart status reports `skipped_rooted_isolation`.
+For the device and account commands above, `KEYMAN_ROOT` must be an existing canonical absolute directory other than `/`. Logical `/dev/...` arguments must resolve to block devices under that root's `dev` directory. Rooted `admin-password` needs an `owner` account in the scratch passwd and shadow files. When `smbpasswd` is available, it also requires a regular `etc/samba/smb.conf` under the scratch root whose passdb storage points into the same tree. Service restarts report `skipped_rooted_isolation`.
 
-Source or runtime proof belongs in an isolated scratch fixture with dedicated block devices, mounted only inside that proof's namespace. Never aim a fixture request at host devices or live vault/NAS mounts. The JSON examples above contain placeholders, not secrets; do not put credentials in source-control examples, argv, receipts, or logs.
+Use dedicated scratch block devices, not host devices or live vault/NAS mounts. Do not put credentials in source-control examples, command arguments, receipts, or logs.
 
 Planned requests inspect actual credentials and slot metadata but perform no writes, including no native `newkey`, LUKS changes, or exchange lifecycle. They create no delayed cleanup process. Apply receipts remain truthful about partial state rather than implying rollback where none occurred.

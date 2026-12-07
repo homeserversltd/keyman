@@ -1,40 +1,29 @@
-# Keyman installer band
+# Keyman Python commands
 
-The Python installer remains the public install front door, but new runtime
-technology uses the Rust Keyman binary. Installation builds it with
-`Makefile.rust`, directs the artifact to `rust/target/keyman-x86_64` (inside
-the ignored Rust target tree), and installs it as `runtime_dir/keyman`.
-Runtime copying excludes Rust target/cache directories. No generic `make`, C
-binary, shell-script, or `PATH` fallback is used. The compatibility flag
-`--no-build-crypto` skips the Rust build and requires an existing executable at
-the declared runtime path.
+Use the repository's top-level `index.py` for these commands:
 
-```text
-python3 index.py plan --profile vault-only
-sudo python3 index.py install --profile vault-only
-python3 index.py rotate --dry-run --profile vault-only
-```
+- `python3 index.py plan` prints a redacted JSON plan without applying the
+  listed operations.
+- `python3 index.py rotate` requests local service-suite rotation, which
+  re-encrypts existing service records. It can also change the selected local
+  account password when requested. Use `rotate --dry-run` to preview the plan.
+  To supply the current and new suite passwords, use the corresponding
+  `--current-service-suite-secret-file` and `--new-service-suite-secret-file`
+  options with protected files. Python passes the suite passwords to
+  `keyman rotate-suite --stdin`, not as command arguments.
+- `python3 index.py mgla` provides `keygen SERVICE`, `keyline SERVICE`,
+  `sign SERVICE`, and `succeed OLD NEW`. `keygen` requires a terminal and
+  refuses to overwrite an existing credential. `keyline` prints the public
+  key line, `sign` reads one exact MGLA1 body from standard input, and
+  `succeed` signs a succession record with the old key. These commands use a
+  mounted exchange tmpfs and the native `keyman` executable. Python's MGLA
+  interface does not provide the Rust CLI's `verify` or `license` verbs.
 
-`KEYMAN_ROOT`, when set, must be an existing canonical absolute non-root
-directory. The installer maps its default Keyman runtime, key, vault, exchange,
-deploy-secret, and SSH paths beneath that root. Custom path overrides that
-cannot be mapped to the Rust fixed paths are refused before mutation; they are
-never ignored or allowed to fall back to live paths.
+## Scratch root
 
-The Caduceus seed is written by the existing `_write_encrypted_key` method,
-not by a `newkey.sh` ceremony. It preserves the SHA-256 identity derived from
-the raw skeleton-key bytes and encrypts with the actual service-suite password.
-The passphrase is delivered to OpenSSL on stdin using `-pass stdin` and is not
-put in argv or environment variables.
-
-Service-suite rotation invokes `runtime_dir/keyman rotate-suite --stdin` with
-one bounded JSON object on stdin. The Rust verb validates and compares the
-current service-suite password before changing keys; the installer suppresses
-child stdout/stderr and returns only a named, secret-free refusal.
-
-The MGLA band uses only native Rust `keyman newkey --stdin SERVICE` and
-`keyman export --scoped SERVICE`. Its lock, TTY/CI restrictions, exclusive
-creation, exchange-tmpfs requirement, and process-owned export cleanup remain
-in force. Neither this installer nor the MGLA band invokes the old shell/C
-field tools. Those files remain byte-preserved for legacy field updater use;
-see root `MIGRATED.txt`.
+Set `KEYMAN_ROOT` to an existing canonical absolute directory other than `/`.
+Keyman paths, including `root/key`, `vault/.keys`, and `mnt/keyexchange`, then
+resolve beneath that directory. An invalid root or an incompatible Keyman path
+override is refused rather than falling back to the normal paths. The MGLA
+exchange must still be a mounted tmpfs. `KEYMAN_ROOT` redirects Keyman paths;
+it does not isolate a requested local account password change.
