@@ -2219,7 +2219,7 @@ fn run_smbpasswd(paths: &Paths, password: &str) -> std::result::Result<Option<bo
     if paths.rooted {
         command.arg("-c").arg(rooted_samba_config(paths)?);
     }
-    command.args(["-s", "owner"]);
+    command.args(["-a", "-s", "owner"]);
     let mut input = Zeroizing::new(Vec::with_capacity(password.len() * 2 + 2));
     input.extend_from_slice(password.as_bytes());
     input.push(b'\n');
