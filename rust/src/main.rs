@@ -15,7 +15,6 @@ use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 mod crown;
-mod keystartup;
 mod mgla;
 
 type Aes256CbcEncryptor = cbc::Encryptor<Aes256>;
@@ -155,10 +154,6 @@ impl Paths {
             Err(_) => return Err(KeymanError::Io("cannot inspect explicit path")),
         }
         Ok(resolved)
-    }
-
-    fn skeleton(&self) -> PathBuf {
-        self.fixed("root/key/skeleton.key")
     }
 
     fn vault(&self) -> PathBuf {
@@ -391,27 +386,6 @@ fn read_input_file(path: &Path) -> Result<Vec<u8>> {
         return Err(KeymanError::Input("input exceeds the supported size limit"));
     }
     Ok(bytes)
-}
-
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(u64, u64)> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
-    let mut file = options
-        .open(path)
-        .map_err(|_| KeymanError::Io("cannot create key file"))?;
-    let identity = match file.metadata() {
-        Ok(metadata) => (metadata.dev(), metadata.ino()),
-        Err(_) => {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(KeymanError::Io("cannot inspect key file"));
-        }
-    };
-    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
-        let _ = fs::remove_file(path);
-        return Err(KeymanError::Io("cannot write key file"));
-    }
-    Ok(identity)
 }
 
 fn write_new_exclusive(
@@ -812,56 +786,6 @@ fn generate_skeleton_secret() -> Result<Zeroizing<Vec<u8>>> {
     }
     random.zeroize();
     Ok(generated)
-}
-
-fn native_init(paths: &Paths) -> Result<Value> {
-    paths.ensure_key_directories()?;
-    let skeleton_path = paths.skeleton();
-    let suite_path = paths.suite_key();
-    let skeleton_exists = match fs::symlink_metadata(&skeleton_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(KeymanError::Io("skeleton key path is not a regular file"));
-        }
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return Err(KeymanError::Io("cannot inspect skeleton key")),
-    };
-    let suite_exists = match fs::symlink_metadata(&suite_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(KeymanError::Io(
-                "service suite key path is not a regular file",
-            ));
-        }
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return Err(KeymanError::Io("cannot inspect service suite key")),
-    };
-    if !skeleton_exists && suite_exists {
-        return Err(KeymanError::Crypto);
-    }
-
-    let mut created_skeleton = false;
-    if !skeleton_exists {
-        let mut bytes = generate_skeleton_secret()?;
-        bytes.push(b'\n');
-        write_new_file(&skeleton_path, &bytes)?;
-        created_skeleton = true;
-    }
-    let skeleton = paths.read_skeleton()?;
-
-    let mut created_suite = false;
-    if !suite_exists {
-        let suite_content = format_credentials(b"service_suite", &skeleton)?;
-        let encrypted = encrypt_blob(&skeleton, &suite_content)?;
-        write_new_file(&suite_path, &encrypted)?;
-        created_suite = true;
-    }
-
-    let mut receipt = receipt_base("init");
-    receipt.insert("created_skeleton".into(), Value::Bool(created_skeleton));
-    receipt.insert("created_service_suite".into(), Value::Bool(created_suite));
-    receipt.insert("secret_free".into(), Value::Bool(true));
-    Ok(Value::Object(receipt))
 }
 
 pub(crate) fn native_newkey(
@@ -1901,7 +1825,7 @@ fn emit_receipt(value: Value) {
 }
 
 fn usage() -> &'static str {
-    "Usage: keyman <init|newkey|export|delete|rotate-suite> ... | keyman keystartup --automated [--keep-owner-password] (native keystartup.sh door; AUTOMATED_SETUP=1 also opts in; OVERWRITES owner password with skeleton key unless --keep-owner-password skips owner/deploy steps) | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman mgla <keygen|keyline|sign|verify|license|succeed> ... | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
+    "Usage: keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman mgla <keygen|keyline|sign|verify|license|succeed> ... | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
 }
 
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
@@ -1967,9 +1891,6 @@ fn run(args: &mut [String]) -> Result<()> {
         // Verification has no vault or KEYMAN_ROOT dependency.
         return mgla::run(&args[1..]);
     }
-    if args[0] == "keystartup" {
-        return keystartup::run(args);
-    }
     if crown::is_verb(args[0].as_str()) {
         return Err(KeymanError::CrownExit(crown::run(args)));
     }
@@ -2012,11 +1933,6 @@ fn run(args: &mut [String]) -> Result<()> {
         return run_crypto(&paths, args);
     }
     match args[0].as_str() {
-        "init" if args.len() == 1 => {
-            let receipt = native_init(&paths)?;
-            emit_receipt(receipt);
-            Ok(())
-        }
         "newkey" if args.len() == 4 && args[1] == "--stdin" && args[3] == "--replace" => {
             let receipt = native_newkey_stdin(&paths, &args[2], true)?;
             emit_receipt(receipt);
@@ -2069,7 +1985,7 @@ fn run(args: &mut [String]) -> Result<()> {
             emit_receipt(receipt);
             Ok(())
         }
-        "init" | "newkey" | "export" | "delete" | "rotate-suite" => {
+        "newkey" | "export" | "delete" | "rotate-suite" => {
             Err(KeymanError::Usage("invalid arguments"))
         }
         _ => Err(KeymanError::Usage(usage())),

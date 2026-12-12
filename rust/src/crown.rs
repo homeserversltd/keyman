@@ -1778,7 +1778,7 @@ fn exchange_lock(paths: &Paths) -> std::result::Result<File, &'static str> {
     Ok(file)
 }
 
-pub(crate) struct ExchangeSession {
+struct ExchangeSession {
     directory: PathBuf,
     mounted: bool,
     export_identity: Option<(PathBuf, u64, u64)>,
@@ -1786,7 +1786,7 @@ pub(crate) struct ExchangeSession {
 }
 
 impl ExchangeSession {
-    pub(crate) fn begin(paths: &Paths) -> std::result::Result<Self, &'static str> {
+    fn begin(paths: &Paths) -> std::result::Result<Self, &'static str> {
         paths
             .ensure_directories("mnt")
             .map_err(|_| "keyman-exchange-directory-failed")?;
@@ -1840,7 +1840,7 @@ impl ExchangeSession {
         Ok(Zeroizing::new(bytes))
     }
 
-    pub(crate) fn cleanup(&mut self) -> std::result::Result<(), &'static str> {
+    fn cleanup(&mut self) -> std::result::Result<(), &'static str> {
         let mut first_error = None;
         if let Some((path, device, inode)) = self.export_identity.take() {
             match secure_remove_if_identity(&path, device, inode) {
