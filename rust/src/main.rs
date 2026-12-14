@@ -16,6 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod crown;
 mod mgla;
+mod schema;
 
 type Aes256CbcEncryptor = cbc::Encryptor<Aes256>;
 type Aes256CbcDecryptor = cbc::Decryptor<Aes256>;
@@ -1825,7 +1826,7 @@ fn emit_receipt(value: Value) {
 }
 
 fn usage() -> &'static str {
-    "Usage: keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman mgla <keygen|keyline|sign|verify|license|succeed> ... | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
+    "Usage: keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman mgla <keygen|keyline|sign|verify|license|succeed> ... | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
 }
 
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
@@ -1885,6 +1886,17 @@ fn run(args: &mut [String]) -> Result<()> {
     }
     if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
         println!("{}", usage());
+        return Ok(());
+    }
+    if args[0] == "schema" {
+        let registry = schema::SchemaRegistry::global();
+        let json = match args.len() {
+            1 => registry.index_json(),
+            2 => registry.get(&args[1]).ok_or(KeymanError::Input("unknown schema"))?.json,
+            _ => return Err(KeymanError::Usage("invalid schema arguments")),
+        };
+        std::io::stdout().write_all(json.as_bytes())
+            .map_err(|_| KeymanError::Io("cannot write schema"))?;
         return Ok(());
     }
     if args[0] == "mgla" {
