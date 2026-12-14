@@ -113,6 +113,8 @@ pub(crate) fn run() -> i32 {
     let target_username = operand(&input.0, "target", "username");
     let target = operand(&input.0, "target", "target");
     let device_present = input.0.pointer("/target/device").and_then(Value::as_str).is_some();
+    let invalid_status_device = command == "key-status" && input.0.pointer("/target/device")
+        .is_some_and(|value| !value.is_null() && !value.is_string());
     let device = operand(&input.0, "target", "device");
     let strategy = operand(&input.0, "target", "strategy");
     let username = operand(&input.0, "flags", "username");
@@ -134,9 +136,12 @@ pub(crate) fn run() -> i32 {
                 }
                 collect_strings(value, &mut all_secrets);
                 if command == "create-key" && name == "old_device_passwords" && value.is_object() {
-                    let mut nested_paths = Vec::new();
-                    scrub(value, "flags.old_device_passwords", &all_secrets, &mut nested_paths);
-                    redacted.extend(nested_paths);
+                    if let Some(devices) = value.as_object_mut() {
+                        for password in devices.values_mut() {
+                            crate::zeroize_json_value(password);
+                            *password = Value::String(REDACTED.to_owned());
+                        }
+                    }
                 } else {
                     crate::zeroize_json_value(value);
                     *value = Value::String(REDACTED.to_owned());
@@ -148,7 +153,7 @@ pub(crate) fn run() -> i32 {
     // Keep operation inputs in zeroizing memory before scrubbing colliding envelope values.
     scrub(&mut input.0, "", &all_secrets, &mut redacted);
     let crown = matches!(command, "key-status" | "create-key" | "update-key" | "admin-password");
-    let outcome = if invalid_secret {
+    let outcome = if invalid_secret || invalid_status_device {
         Err(KeymanError::Input("invalid secret field"))
     } else if crown {
         let flags = crown_flags.0.as_object().expect("object flags");
@@ -198,7 +203,7 @@ pub(crate) fn run() -> i32 {
     redacted.dedup();
     let intent = input.0.get("intent_id").cloned().unwrap_or(Value::Null);
     let envelope = std::mem::replace(&mut input.0, Value::Null);
-    let out = receipt(command, intent, envelope, ok, changed, signal.as_deref(), payload, redacted, !invalid_secret);
+    let out = receipt(command, intent, envelope, ok, changed, signal.as_deref(), payload, redacted, !(invalid_secret || invalid_status_device));
     println!("{out}");
     if ok { 0 } else { 1 }
 }
