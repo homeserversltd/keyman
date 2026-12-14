@@ -18,6 +18,10 @@ mod alkahest;
 mod crown;
 mod schema;
 
+pub const BUILD_SOURCE_SHA: &str = env!("KEYMAN_BUILD_SHA");
+#[used]
+static LIVENESS_MARKER: &str = env!("KEYMAN_LIVENESS_MARKER");
+
 type Aes256CbcEncryptor = cbc::Encryptor<Aes256>;
 type Aes256CbcDecryptor = cbc::Decryptor<Aes256>;
 
@@ -1838,7 +1842,7 @@ fn emit_receipt(value: Value) {
 }
 
 fn usage() -> &'static str {
-    "Usage: keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
+    "Usage: keyman version | keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
 }
 
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
@@ -1895,6 +1899,11 @@ fn run(args: &mut [String]) -> Result<()> {
     }
     if args.is_empty() {
         return Err(KeymanError::Usage(usage()));
+    }
+    if args[0] == "version" && args.len() == 1 {
+        std::hint::black_box(LIVENESS_MARKER);
+        println!("{{\"binary\":\"keyman\",\"source_sha\":\"{BUILD_SOURCE_SHA}\"}}");
+        return Ok(());
     }
     if args[0] == "alkahest" {
         return Err(KeymanError::CrownExit(alkahest::run()));

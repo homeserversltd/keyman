@@ -30,7 +30,7 @@ steps:
         printf "%s\n" "$rustc_version" > .release/rustc-version
         env_sha=$(printf '%s\n%s\n%s\n' "$rustc_info" "$(cargo -V)" x86_64-unknown-linux-gnu | sha256sum | cut -d' ' -f1)
         printf "%s\n" "$env_sha" > .release/env-sha
-        make -f Makefile.rust
+        KEYMAN_BUILD_SHA="$${CI_COMMIT_SHA}" make -f Makefile.rust
         python3 - <<'PY'
         import hashlib
         from pathlib import Path

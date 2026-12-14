@@ -4,6 +4,30 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn build_source_sha() -> String {
+    for name in ["KEYMAN_BUILD_SHA", "CI_COMMIT_SHA"] {
+        if let Ok(value) = env::var(name) {
+            if valid_sha(&value) {
+                return value;
+            }
+        }
+    }
+    Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| valid_sha(value))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
 
 fn read_json(path: &Path) -> (String, Value) {
     let text = fs::read_to_string(path)
@@ -26,6 +50,11 @@ fn require_members(value: &Value, names: &[&str], context: &str) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=KEYMAN_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=CI_COMMIT_SHA");
+    let sha = build_source_sha();
+    println!("cargo:rustc-env=KEYMAN_BUILD_SHA={sha}");
+    println!("cargo:rustc-env=KEYMAN_LIVENESS_MARKER=keyman.liveness.v1{sha}");
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root = manifest.join("../schema");
     println!("cargo:rerun-if-changed=../schema/index.json");
