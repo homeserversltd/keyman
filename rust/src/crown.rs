@@ -42,6 +42,8 @@ pub(crate) fn run(args: &[String]) -> i32 {
         ),
     };
     let ok = receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let secret_fields = crate::schema::SchemaRegistry::global().secret_fields_for(operation);
+    let receipt = crate::alkahest::wrap_cli_receipt(operation, receipt, Value::Null, secret_fields);
     println!("{receipt}");
     if ok {
         0
@@ -785,6 +787,14 @@ fn key_status(args: &[String]) -> Value {
     }
 }
 
+pub(crate) fn run_key_status(device: Option<&str>) -> Value {
+    let mut args = vec!["key-status".to_owned()];
+    if let Some(device) = device {
+        args.extend(["--device".to_owned(), device.to_owned()]);
+    }
+    key_status(&args)
+}
+
 fn status_row(device: &Device, role: &str) -> std::result::Result<Value, &'static str> {
     let snapshot = inspect_luks(device)?;
     Ok(json!({
@@ -1503,7 +1513,18 @@ fn create_key(args: &[String]) -> Value {
         Ok(document) => document,
         Err(signal) => return failure_receipt("create-key", false, false, signal, json!({})),
     };
-    let object = object(&document);
+    let flags = object(&document);
+    let mut result = create_key_request(args, flags);
+    crate::alkahest::scrub_crown_receipt("create-key", flags, &mut result);
+    result
+}
+
+pub(crate) fn run_create_key(target: &str, strategy: &str, flags: &Map<String, Value>) -> Value {
+    let args = vec!["create-key".into(), "--target".into(), target.into(), "--strategy".into(), strategy.into()];
+    create_key_request(&args, flags)
+}
+
+fn create_key_request(args: &[String], object: &Map<String, Value>) -> Value {
     let planned = planned_field(object).unwrap_or(false);
     if let Err(signal) = planned_field(object) {
         return failure_receipt("create-key", false, false, signal, json!({}));
@@ -1914,7 +1935,18 @@ fn update_key(args: &[String]) -> Value {
         Ok(document) => document,
         Err(signal) => return failure_receipt("update-key", false, false, signal, json!({})),
     };
-    let object = object(&document);
+    let flags = object(&document);
+    let mut result = update_key_request(args, flags);
+    crate::alkahest::scrub_crown_receipt("update-key", flags, &mut result);
+    result
+}
+
+pub(crate) fn run_update_key(device: &str, strategy: &str, flags: &Map<String, Value>) -> Value {
+    let args = vec!["update-key".into(), "--device".into(), device.into(), "--strategy".into(), strategy.into()];
+    update_key_request(&args, flags)
+}
+
+fn update_key_request(args: &[String], object: &Map<String, Value>) -> Value {
     let planned = planned_field(object).unwrap_or(false);
     if let Err(signal) = planned_field(object) {
         return failure_receipt("update-key", false, false, signal, json!({}));
@@ -2287,7 +2319,17 @@ fn admin_password(args: &[String]) -> Value {
         Ok(document) => document,
         Err(signal) => return failure_receipt("admin-password", false, false, signal, json!({})),
     };
-    let object = object(&document);
+    let flags = object(&document);
+    let mut result = admin_password_request(args, flags);
+    crate::alkahest::scrub_crown_receipt("admin-password", flags, &mut result);
+    result
+}
+
+pub(crate) fn run_admin_password(flags: &Map<String, Value>) -> Value {
+    admin_password_request(&["admin-password".into()], flags)
+}
+
+fn admin_password_request(args: &[String], object: &Map<String, Value>) -> Value {
     let planned = planned_field(object).unwrap_or(false);
     if let Err(signal) = planned_field(object) {
         return failure_receipt("admin-password", false, false, signal, json!({}));

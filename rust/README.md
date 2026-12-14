@@ -4,6 +4,16 @@ The Rust `keyman` command manages service credentials, encrypted-volume keys,
 and MGLA attestations. Use standard input for secrets rather than command
 arguments.
 
+## Cooked schemas and Alkahest
+
+`keyman schema [id|command]` inspects the embedded schemas; without an
+argument it lists the index. `keyman alkahest` reads one `keyman.command.v1`
+JSON envelope from stdin and returns a secret-free `keyman.receipt.v1` on
+stdout. Supply secrets only in declared secret flags: their values and any
+colliding envelope values are redacted, taking precedence over preserving
+unknown fields. The ten native CLI verbs retain their existing top-level
+receipt fields and add the Alkahest receipt fields for compatibility.
+
 ## Native vault verbs
 
 ```text

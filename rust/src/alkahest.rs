@@ -7,7 +7,7 @@ use zeroize::{Zeroize, Zeroizing};
 const REDACTED: &str = "[REDACTED]";
 const LIMIT: u64 = 64 * 1024;
 
-fn receipt(command: &str, intent: Value, envelope: Value, ok: bool, changed: bool,
+fn receipt(command: &str, intent: Value, envelope: Value, ok: bool, changed: Value,
            signal: Option<&str>, payload: Value, redacted: Vec<String>, attempted: bool) -> Value {
     json!({
         "schema": "keyman.receipt.v1", "schema_version": "1.0.0", "ok": ok,
@@ -24,7 +24,7 @@ fn receipt(command: &str, intent: Value, envelope: Value, ok: bool, changed: boo
 }
 
 fn refuse(signal: &str, envelope: Value) -> i32 {
-    println!("{}", receipt("", Value::Null, envelope, false, false, Some(signal), Value::Null, vec![], false));
+    println!("{}", receipt("", Value::Null, envelope, false, Value::Bool(false), Some(signal), Value::Null, vec![], false));
     1
 }
 
@@ -69,6 +69,17 @@ fn scrub(value: &mut Value, path: &str, secrets: &[Zeroizing<String>], paths: &m
     }
 }
 
+pub(crate) fn scrub_crown_receipt(command: &str, flags: &Map<String, Value>, receipt: &mut Value) {
+    let mut secrets = Vec::new();
+    for &name in SchemaRegistry::global().secret_fields_for(command) {
+        if let Some(value) = flags.get(name) { collect_strings(value, &mut secrets); }
+    }
+    let mut paths = Vec::new();
+    for name in ["details", "firstMissingSignal"] {
+        if let Some(value) = receipt.get_mut(name) { scrub(value, name, &secrets, &mut paths); }
+    }
+}
+
 fn operand(document: &Value, room: &str, key: &str) -> Zeroizing<String> {
     Zeroizing::new(document.get(room).and_then(|v| v.get(key)).and_then(Value::as_str).unwrap_or("").to_owned())
 }
@@ -100,35 +111,56 @@ pub(crate) fn run() -> i32 {
     let service = operand(&input.0, "target", "service");
     let drive = operand(&input.0, "target", "drive");
     let target_username = operand(&input.0, "target", "username");
+    let target = operand(&input.0, "target", "target");
+    let device_present = input.0.pointer("/target/device").and_then(Value::as_str).is_some();
+    let device = operand(&input.0, "target", "device");
+    let strategy = operand(&input.0, "target", "strategy");
     let username = operand(&input.0, "flags", "username");
     let replace = input.0.pointer("/flags/replace").and_then(Value::as_bool).unwrap_or(false);
     let scoped = input.0.pointer("/flags/scoped").and_then(Value::as_bool).unwrap_or(false);
     let mut redacted = Vec::new();
     let mut all_secrets = Vec::new();
     let mut fields = BTreeMap::new();
+    // Retain the original typed flags only in a zeroizing document for Crown.
+    let crown_flags = SecretJson(input.0.get("flags").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})));
     let mut invalid_secret = false;
     if let Some(flags) = input.0.get_mut("flags").and_then(Value::as_object_mut) {
         for &name in SchemaRegistry::global().secret_fields_for(command) {
             if let Some(value) = flags.get_mut(name) {
                 if let Some(s) = value.as_str() {
                     fields.insert(name.to_owned(), Zeroizing::new(s.to_owned()));
-                } else if !value.is_null() && command != "create-key" {
+                } else if !value.is_null() && !(command == "create-key" && name == "old_device_passwords" && value.is_object()) {
                     invalid_secret = true;
                 }
                 collect_strings(value, &mut all_secrets);
-                crate::zeroize_json_value(value);
-                *value = Value::String(REDACTED.to_owned());
+                if command == "create-key" && name == "old_device_passwords" && value.is_object() {
+                    let mut nested_paths = Vec::new();
+                    scrub(value, "flags.old_device_passwords", &all_secrets, &mut nested_paths);
+                    redacted.extend(nested_paths);
+                } else {
+                    crate::zeroize_json_value(value);
+                    *value = Value::String(REDACTED.to_owned());
+                }
                 redacted.push(name.to_owned());
             }
         }
     }
     // Keep operation inputs in zeroizing memory before scrubbing colliding envelope values.
     scrub(&mut input.0, "", &all_secrets, &mut redacted);
-    let pending = matches!(command, "key-status" | "create-key" | "update-key" | "admin-password");
-    let outcome = if pending {
-        Err(KeymanError::Input("keyman-crown-dispatch-pending-step3b"))
-    } else if invalid_secret {
+    let crown = matches!(command, "key-status" | "create-key" | "update-key" | "admin-password");
+    let outcome = if invalid_secret {
         Err(KeymanError::Input("invalid secret field"))
+    } else if crown {
+        let flags = crown_flags.0.as_object().expect("object flags");
+        let mut result = match command {
+            "key-status" => crate::crown::run_key_status(if device_present { Some(&device) } else { None }),
+            "create-key" => crate::crown::run_create_key(&target, &strategy, flags),
+            "update-key" => crate::crown::run_update_key(&device, &strategy, flags),
+            "admin-password" => crate::crown::run_admin_password(flags),
+            _ => unreachable!(),
+        };
+        scrub_crown_receipt(command, flags, &mut result);
+        Ok(result)
     } else {
         (|| -> crate::Result<Value> {
             let paths = Paths::from_environment()?;
@@ -145,17 +177,28 @@ pub(crate) fn run() -> i32 {
             }
         })()
     };
-    let (ok, signal, mut payload) = match outcome {
-        Ok(value) => (true, None, value),
-        Err(_) if pending => (false, Some("keyman-crown-dispatch-pending-step3b"), Value::Null),
-        Err(_) => (false, Some("keyman-command-failed"), Value::Null),
+    let (ok, changed, mut signal, mut payload) = match outcome {
+        Ok(value) if crown => (
+            value.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            value.get("changed").cloned().unwrap_or(Value::Null),
+            value.get("firstMissingSignal").and_then(Value::as_str).map(str::to_owned),
+            value.get("details").cloned().unwrap_or(Value::Null),
+        ),
+        Ok(value) => (true, Value::Bool(command != "export"), None, value),
+        Err(_) => (false, Value::Null, Some("keyman-command-failed".to_owned()), Value::Null),
     };
     scrub(&mut payload, "payload", &all_secrets, &mut redacted);
+    if let Some(text) = signal.as_mut() {
+        if collides(text, &all_secrets) { text.zeroize(); *text = REDACTED.to_owned(); }
+    }
+    for path in &mut redacted {
+        if collides(path, &all_secrets) { path.zeroize(); *path = REDACTED.to_owned(); }
+    }
     redacted.sort();
     redacted.dedup();
     let intent = input.0.get("intent_id").cloned().unwrap_or(Value::Null);
     let envelope = std::mem::replace(&mut input.0, Value::Null);
-    let out = receipt(command, intent, envelope, ok, ok && command != "export", signal, payload, redacted, !pending);
+    let out = receipt(command, intent, envelope, ok, changed, signal.as_deref(), payload, redacted, !invalid_secret);
     println!("{out}");
     if ok { 0 } else { 1 }
 }
@@ -166,8 +209,9 @@ pub(crate) fn wrap_cli_receipt(command: &str, legacy_receipt: Value, target: Val
     let envelope = json!({"schema": "keyman.command.v1", "intent_id": null, "transition": command,
                           "version": null, "timestamp": null, "target": target, "flags": flags});
     let ok = legacy_receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let changed = ok && command != "export";
-    let mut result = receipt(command, Value::Null, envelope, ok, changed, None,
+    let changed = legacy_receipt.get("changed").cloned().unwrap_or_else(|| Value::Bool(ok && command != "export"));
+    let signal = legacy_receipt.get("firstMissingSignal").and_then(Value::as_str);
+    let mut result = receipt(command, Value::Null, envelope, ok, changed, signal,
                              legacy_receipt.clone(), redacted_fields.iter().map(|s| s.to_string()).collect(), true);
     if let (Some(out), Some(legacy)) = (result.as_object_mut(), legacy_receipt.as_object()) {
         for (key, value) in legacy { out.insert(key.clone(), value.clone()); }
