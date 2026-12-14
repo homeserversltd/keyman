@@ -47,7 +47,7 @@
   },
   "six_lines": {
     "declared": "Caller declares update-luks with keyman.command.v1 and commands/update-luks.",
-    "admitted": "Keyman selects the declared command and its inputs; existing authority and custody rules remain in force.",
+    "admitted": "Native dispatch currently selects the verb and parses inputs without these schema seats; future Alkahest admission will read this seat while preserving authority and custody rules.",
     "struck": "Update the selected LUKS drive credential.",
     "done": "The native operation completes or reports its failure; no secret is included in the result.",
     "received": "The caller receives the outcome; keyman.receipt.v1 is the future answered envelope, not emitted by this schema-only step.",
