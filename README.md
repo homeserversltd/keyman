@@ -19,8 +19,6 @@ Keyman keeps it simple. Your secrets stay locked on your own hardware, each app 
 3. **Hand off** — Keyman passes the key in memory only, never writing plaintext to disk.
 4. **Wipe** — The memory is erased the second the handoff finishes.
 
-Keyman also handles offline **MGLA** signature verification so appliances can check signed releases with zero activation servers.
-
 ## Part of the Sovereign 3
 
 Keyman is part of the **Sovereign 3** appliance suite from **HOMESERVER LLC**:

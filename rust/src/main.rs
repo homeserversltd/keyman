@@ -16,7 +16,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod alkahest;
 mod crown;
-mod mgla;
 mod schema;
 
 type Aes256CbcEncryptor = cbc::Encryptor<Aes256>;
@@ -45,7 +44,6 @@ enum KeymanError {
     Io(&'static str),
     Crypto,
     CrownExit(i32),
-    Reported(i32),
 }
 
 impl KeymanError {
@@ -55,7 +53,7 @@ impl KeymanError {
             Self::Io(_) => 2,
             Self::Input(_) => 3,
             Self::Usage(_) => 4,
-            Self::CrownExit(code) | Self::Reported(code) => *code,
+            Self::CrownExit(code) => *code,
         }
     }
 
@@ -63,7 +61,7 @@ impl KeymanError {
         match self {
             Self::Usage(message) | Self::Input(message) | Self::Io(message) => message,
             Self::Crypto => "cryptographic operation failed",
-            Self::CrownExit(_) | Self::Reported(_) => "",
+            Self::CrownExit(_) => "",
         }
     }
 }
@@ -1840,7 +1838,7 @@ fn emit_receipt(value: Value) {
 }
 
 fn usage() -> &'static str {
-    "Usage: keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman mgla <keygen|keyline|sign|verify|license|succeed> ... | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
+    "Usage: keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
 }
 
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
@@ -1915,10 +1913,6 @@ fn run(args: &mut [String]) -> Result<()> {
         std::io::stdout().write_all(json.as_bytes())
             .map_err(|_| KeymanError::Io("cannot write schema"))?;
         return Ok(());
-    }
-    if args[0] == "mgla" {
-        // Verification has no vault or KEYMAN_ROOT dependency.
-        return mgla::run(&args[1..]);
     }
     if crown::is_verb(args[0].as_str()) {
         return Err(KeymanError::CrownExit(crown::run(args)));
@@ -2029,7 +2023,7 @@ fn main() {
     }
     if let Err(error) = result {
         match error {
-            KeymanError::CrownExit(code) | KeymanError::Reported(code) => std::process::exit(code),
+            KeymanError::CrownExit(code) => std::process::exit(code),
             error => {
                 eprintln!("ERROR: {}", error.message());
                 std::process::exit(error.exit_code());

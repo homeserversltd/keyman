@@ -1,8 +1,7 @@
 # Keyman Rust CLI
 
-The Rust `keyman` command manages service credentials, encrypted-volume keys,
-and MGLA attestations. Use standard input for secrets rather than command
-arguments.
+The Rust `keyman` command manages service credentials and encrypted-volume keys.
+Use standard input for secrets rather than command arguments.
 
 ## Cooked schemas and Alkahest
 
@@ -47,58 +46,6 @@ export. The unscoped export mode and its timer remain unchanged.
 and `new_password`. It validates and zeroizes the document, checks the current
 suite password before mutation, and emits a secret-free native receipt. The
 existing argv rotation forms remain unchanged.
-
-## MGLA signatures and licenses
-
-Rust `keyman mgla` implements `keygen SERVICE`, `keyline SERVICE`,
-`sign SERVICE`, `verify`, `license`, and `succeed OLD NEW` natively. It never starts
-Python or exports a seed. Credentials remain `username="mgla"` and a
-64-character lowercase hex seed as the password, encrypted by the ordinary
-Keyman service-key helpers. Seed buffers, credential plaintext, and the
-Ed25519 signing key are zeroized on drop, including refusal paths.
-
-`keygen` requires a TTY, refuses CI and existing services, and prints only
-`key=<id>` and the public MGLA-KEY1 line. `sign` accepts 1–64 LF-separated
-MGLA1 bodies, each at most 16 KiB, with an optional final LF; blank records,
-CR and non-printable bytes are refused. It decrypts once and validates every
-body and key id before signing or writing any output. Signatures cover the
-unchanged body bytes. Mint, sign, and succession emit one bounded metadata
-deed line to stderr; no body, seed or signature is logged. `keyline` and
-`verify` are reads and emit no deed line.
-
-`verify` needs neither a vault nor root. Stdin is a public MGLA-KEY1 line
-followed by one or more attestation lines. It prints VALID, INVALID with a
-reason, or UNKNOWN for other MGLA-family formats.
-Surrounding whitespace and NUL padding are ignored only by verification.
-Verification streams bounded records (64 KiB each); an oversized record is
-INVALID and does not prevent judging subsequent records. Exit is nonzero
-if any record is not VALID. `succeed` retains the old-key-signed MGLA-SUCC1
-grammar and refuses identical services or keys.
-
-`license` takes no arguments. Stdin contains exactly two LF-delimited public
-records: the MGLA1 identity line first, then its MGLA-KEY1 key line (the last
-LF is optional). It reuses the offline verifier, including key-id and
-Ed25519 signature checks. Invalid, missing, extra or oversized records refuse
-with `mgla-license-line-invalid` and no license output. Like `verify`, it does
-not read a vault, private key, or `KEYMAN_ROOT`.
-
-The binary discovers the running root filesystem UUID itself through fixed
-`/usr/bin/findmnt -n -o UUID --mountpoint /`, with an empty child environment;
-there is no UUID, serial, path or executable override. A missing UUID refuses
-with `mgla-license-drive-uuid-unavailable`. It reads only
-`/sys/class/dmi/id/board_serial` for the optional board serial and trims it.
-Unreadable or empty values, case-insensitive prefixes `default`, `to be
-filled`, `not specified`, `none`, `n/a`, `system serial`, and values made of
-one repeated character count as absent. It never reads product serial,
-product UUID, MAC, TPM, or drive hardware serials.
-
-Success prints only `license=<64 lowercase hex>` and LF. The hash is SHA-256
-of the UTF-8 bytes `drive=<uuid>\nboard=<serial or empty>\nline=<identity line>`,
-with actual LF separators and no final LF. The identity is literal input
-without its LF record delimiter; padding ignored during verification is not
-stripped from the hash. One bounded metadata deed goes to stderr, naming
-`board_serial_present` but never the UUID, serial, identity or license.
-This derives a drive-bound license without writing anything to disk.
 
 ## Device and account commands
 
