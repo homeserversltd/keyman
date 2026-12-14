@@ -1,0 +1,79 @@
+{
+  "description": "Keyman schema seats, paired with applicable Caduceus intent seats.",
+  "authority": {
+    "owner": "keyman",
+    "path": "schema/index.json"
+  },
+  "schemas": [
+    {
+      "id": "keyman.command.v1",
+      "path": "keyman.command.v1.json",
+      "kind": "envelope"
+    },
+    {
+      "id": "keyman.receipt.v1",
+      "path": "keyman.receipt.v1.json",
+      "kind": "receipt"
+    },
+    {
+      "id": "commands/newkey",
+      "path": "commands/newkey.json",
+      "kind": "command",
+      "command": "newkey"
+    },
+    {
+      "id": "commands/export",
+      "path": "commands/export.json",
+      "kind": "command",
+      "command": "export"
+    },
+    {
+      "id": "commands/delete",
+      "path": "commands/delete.json",
+      "kind": "command",
+      "command": "delete"
+    },
+    {
+      "id": "commands/rotate-suite",
+      "path": "commands/rotate-suite.json",
+      "kind": "command",
+      "command": "rotate-suite"
+    },
+    {
+      "id": "commands/key-status",
+      "path": "commands/key-status.json",
+      "kind": "command",
+      "command": "key-status"
+    },
+    {
+      "id": "commands/create-key",
+      "path": "commands/create-key.json",
+      "kind": "command",
+      "command": "create-key"
+    },
+    {
+      "id": "commands/update-key",
+      "path": "commands/update-key.json",
+      "kind": "command",
+      "command": "update-key"
+    },
+    {
+      "id": "commands/admin-password",
+      "path": "commands/admin-password.json",
+      "kind": "command",
+      "command": "admin-password"
+    },
+    {
+      "id": "commands/update-luks",
+      "path": "commands/update-luks.json",
+      "kind": "command",
+      "command": "update-luks"
+    },
+    {
+      "id": "commands/update-transmission",
+      "path": "commands/update-transmission.json",
+      "kind": "command",
+      "command": "update-transmission"
+    }
+  ]
+}

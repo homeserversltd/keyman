@@ -1,0 +1,47 @@
+{
+  "schema": "keyman.command.v1",
+  "path": "commands/export",
+  "command": "export",
+  "group": "vault",
+  "cli_tokens": [
+    "export"
+  ],
+  "mutation_allowed": true,
+  "target": {
+    "required": [
+      "service"
+    ],
+    "optional": [],
+    "fields": {
+      "service": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "flags": {
+    "required": [],
+    "optional": [
+      "scoped"
+    ],
+    "fields": {
+      "scoped": {
+        "type": "boolean",
+        "required": false,
+        "default": false
+      }
+    }
+  },
+  "returns": {
+    "receipt_schema": "keyman.receipt.v1"
+  },
+  "six_lines": {
+    "declared": "Caller declares export with keyman.command.v1 and commands/export.",
+    "admitted": "Keyman selects the declared command and its inputs; existing authority and custody rules remain in force.",
+    "struck": "Export a service credential through the exchange; scoped export controls its lifecycle.",
+    "done": "The native operation completes or reports its failure; no secret is included in the result.",
+    "received": "The caller receives the outcome; keyman.receipt.v1 is the future answered envelope, not emitted by this schema-only step.",
+    "home": "The caller receives the secret-free result for commands/export; native dispatch is in rust/src/main.rs or rust/src/crown.rs."
+  },
+  "cli_tokens_scope": "Fixed argv tokens after the executable name; operands and flags are declared separately."
+}

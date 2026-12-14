@@ -1,0 +1,128 @@
+{
+  "schema": "keyman.receipt.v1",
+  "schema_version": "1.0.0",
+  "role": "Keyman command answered receipt",
+  "authority": {
+    "owner": "keyman",
+    "path": "schema/keyman.receipt.v1.json"
+  },
+  "evolution": {
+    "law": "additive-only",
+    "missing_field_semantics": "missing field = null = primitive layer",
+    "unknown_fields": "skipped and preserved"
+  },
+  "additionalProperties": true,
+  "required": [
+    "schema",
+    "ok",
+    "command",
+    "envelope",
+    "observed",
+    "could_change_to",
+    "attempt",
+    "final_receipt",
+    "secret_free"
+  ],
+  "optional": [
+    "schema_version",
+    "first_missing_signal",
+    "payload",
+    "intent_id",
+    "redacted_fields"
+  ],
+  "fields": {
+    "schema": {
+      "type": "string",
+      "const": "keyman.receipt.v1"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "command": {
+      "type": "string",
+      "description": "Command answered"
+    },
+    "envelope": {
+      "type": "object",
+      "description": "Whole input envelope including unknown fields and accumulated stamps, with every schema-declared secret: true field replaced by [REDACTED] and zeroized in memory before serialization."
+    },
+    "observed": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "What was observed; name the blocker if observation failed."
+    },
+    "could_change_to": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Proposed state and difference"
+    },
+    "attempt": {
+      "type": [
+        "object",
+        "array",
+        "null"
+      ],
+      "description": "Whether and how each step was attempted"
+    },
+    "final_receipt": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "ok": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "stamps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "secret_free": {
+      "type": "boolean",
+      "const": true
+    },
+    "first_missing_signal": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "payload": {
+      "description": "Secret-free command-specific returned payload; null when absent"
+    },
+    "intent_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "redacted_fields": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

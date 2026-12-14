@@ -1,0 +1,39 @@
+{
+  "schema": "keyman.command.v1",
+  "path": "commands/delete",
+  "command": "delete",
+  "group": "vault",
+  "cli_tokens": [
+    "delete"
+  ],
+  "mutation_allowed": true,
+  "target": {
+    "required": [
+      "service"
+    ],
+    "optional": [],
+    "fields": {
+      "service": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "flags": {
+    "required": [],
+    "optional": [],
+    "fields": {}
+  },
+  "returns": {
+    "receipt_schema": "keyman.receipt.v1"
+  },
+  "six_lines": {
+    "declared": "Caller declares delete with keyman.command.v1 and commands/delete.",
+    "admitted": "Keyman selects the declared command and its inputs; existing authority and custody rules remain in force.",
+    "struck": "Delete a service credential.",
+    "done": "The native operation completes or reports its failure; no secret is included in the result.",
+    "received": "The caller receives the outcome; keyman.receipt.v1 is the future answered envelope, not emitted by this schema-only step.",
+    "home": "The caller receives the secret-free result for commands/delete; native dispatch is in rust/src/main.rs or rust/src/crown.rs."
+  },
+  "cli_tokens_scope": "Fixed argv tokens after the executable name; operands and flags are declared separately."
+}
