@@ -46,8 +46,8 @@
       "description": "Command answered"
     },
     "envelope": {
-      "type": "object",
-      "description": "Whole input envelope including unknown fields and accumulated stamps, with every schema-declared secret: true field replaced by [REDACTED] and zeroized in memory before serialization."
+      "type": ["object", "null"],
+      "description": "Secret safety takes precedence: declared secret fields and colliding values are zeroized and replaced by [REDACTED]. For unresolvable schema or command refusals flags are omitted from the kernel-only envelope, or envelope is null."
     },
     "observed": {
       "type": [

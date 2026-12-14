@@ -1,0 +1,177 @@
+use crate::{schema::SchemaRegistry, KeymanError, Paths, SecretJson};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::io::Read;
+use zeroize::{Zeroize, Zeroizing};
+
+const REDACTED: &str = "[REDACTED]";
+const LIMIT: u64 = 64 * 1024;
+
+fn receipt(command: &str, intent: Value, envelope: Value, ok: bool, changed: bool,
+           signal: Option<&str>, payload: Value, redacted: Vec<String>, attempted: bool) -> Value {
+    json!({
+        "schema": "keyman.receipt.v1", "schema_version": "1.0.0", "ok": ok,
+        "command": command, "intent_id": intent, "envelope": envelope,
+        "observed": if ok { json!({"witness": "native-command", "result": "completed"}) }
+                    else { json!({"witness": "native-command", "blocker": signal}) },
+        "could_change_to": null,
+        "attempt": {"attempted": attempted, "operation": command, "ok": ok},
+        "final_receipt": {"ok": ok, "changed": changed,
+            "stamps": [{"actor": "keyman", "operation": command, "ok": ok}]},
+        "secret_free": true, "redacted_fields": redacted,
+        "first_missing_signal": signal, "payload": payload
+    })
+}
+
+fn refuse(signal: &str, envelope: Value) -> i32 {
+    println!("{}", receipt("", Value::Null, envelope, false, false, Some(signal), Value::Null, vec![], false));
+    1
+}
+
+fn collect_strings(value: &Value, found: &mut Vec<Zeroizing<String>>) {
+    match value {
+        Value::String(s) => found.push(Zeroizing::new(s.clone())),
+        Value::Array(a) => for item in a { collect_strings(item, found); },
+        Value::Object(o) => for item in o.values() { collect_strings(item, found); },
+        _ => {}
+    }
+}
+
+fn collides(s: &str, secrets: &[Zeroizing<String>]) -> bool {
+    secrets.iter().any(|secret| !secret.is_empty() && s.contains(secret.as_str()))
+}
+
+fn scrub(value: &mut Value, path: &str, secrets: &[Zeroizing<String>], paths: &mut Vec<String>) {
+    match value {
+        Value::String(text) if collides(text, secrets) => {
+            text.zeroize();
+            *text = REDACTED.to_owned();
+            paths.push(path.to_owned());
+        }
+        Value::Array(items) => for (i, item) in items.iter_mut().enumerate() {
+            scrub(item, &format!("{path}[{i}]"), secrets, paths);
+        },
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (mut key, mut item) in entries {
+                let path_key = if collides(&key, secrets) { REDACTED } else { key.as_str() };
+                let child = if path.is_empty() { path_key.to_owned() } else { format!("{path}.{path_key}") };
+                scrub(&mut item, &child, secrets, paths);
+                if collides(&key, secrets) {
+                    key.zeroize();
+                    key = REDACTED.to_owned();
+                    paths.push(child);
+                }
+                map.insert(key, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn operand(document: &Value, room: &str, key: &str) -> Zeroizing<String> {
+    Zeroizing::new(document.get(room).and_then(|v| v.get(key)).and_then(Value::as_str).unwrap_or("").to_owned())
+}
+
+fn required_secret<'a>(secrets: &'a BTreeMap<String, Zeroizing<String>>, key: &str) -> crate::Result<&'a str> {
+    secrets.get(key).map(|v| v.as_str()).ok_or(KeymanError::Input("required secret missing"))
+}
+
+pub(crate) fn run() -> i32 {
+    let mut raw = Zeroizing::new(Vec::new());
+    if std::io::stdin().lock().take(LIMIT + 1).read_to_end(&mut raw).is_err() || raw.len() as u64 > LIMIT {
+        return refuse("keyman-envelope-invalid", Value::Null);
+    }
+    let mut input = match serde_json::from_slice::<Value>(&raw) {
+        Ok(v) if v.is_object() => SecretJson(v),
+        _ => return refuse("keyman-envelope-invalid", Value::Null),
+    };
+    if input.0.get("schema").and_then(Value::as_str) != Some("keyman.command.v1") {
+        return refuse("keyman-schema-foreign", json!({}));
+    }
+    if !input.0.get("intent_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return refuse("keyman-intent-id-missing", json!({"schema": "keyman.command.v1"}));
+    }
+    let transition = input.0.get("transition").and_then(Value::as_str).unwrap_or("");
+    let Some(seat) = SchemaRegistry::global().get(transition).filter(|s| s.kind == "command") else {
+        return refuse("keyman-command-unknown", json!({"schema": "keyman.command.v1"}));
+    };
+    let command = seat.command.unwrap_or("");
+    let service = operand(&input.0, "target", "service");
+    let drive = operand(&input.0, "target", "drive");
+    let target_username = operand(&input.0, "target", "username");
+    let username = operand(&input.0, "flags", "username");
+    let replace = input.0.pointer("/flags/replace").and_then(Value::as_bool).unwrap_or(false);
+    let scoped = input.0.pointer("/flags/scoped").and_then(Value::as_bool).unwrap_or(false);
+    let mut redacted = Vec::new();
+    let mut all_secrets = Vec::new();
+    let mut fields = BTreeMap::new();
+    let mut invalid_secret = false;
+    if let Some(flags) = input.0.get_mut("flags").and_then(Value::as_object_mut) {
+        for &name in SchemaRegistry::global().secret_fields_for(command) {
+            if let Some(value) = flags.get_mut(name) {
+                if let Some(s) = value.as_str() {
+                    fields.insert(name.to_owned(), Zeroizing::new(s.to_owned()));
+                } else if !value.is_null() && command != "create-key" {
+                    invalid_secret = true;
+                }
+                collect_strings(value, &mut all_secrets);
+                crate::zeroize_json_value(value);
+                *value = Value::String(REDACTED.to_owned());
+                redacted.push(name.to_owned());
+            }
+        }
+    }
+    // Keep operation inputs in zeroizing memory before scrubbing colliding envelope values.
+    scrub(&mut input.0, "", &all_secrets, &mut redacted);
+    let pending = matches!(command, "key-status" | "create-key" | "update-key" | "admin-password");
+    let outcome = if pending {
+        Err(KeymanError::Input("keyman-crown-dispatch-pending-step3b"))
+    } else if invalid_secret {
+        Err(KeymanError::Input("invalid secret field"))
+    } else {
+        (|| -> crate::Result<Value> {
+            let paths = Paths::from_environment()?;
+            match command {
+                "newkey" => crate::native_newkey_bytes(&paths, &service, username.as_bytes(), required_secret(&fields, "password")?.as_bytes(), replace),
+                "export" if scoped => crate::native_export_scoped(&paths, &service),
+                "export" => crate::native_export(&paths, &service),
+                "delete" => crate::native_delete(&paths, &service),
+                "rotate-suite" if fields.is_empty() => crate::native_rotate_suite(&paths, None),
+                "rotate-suite" => crate::native_rotate_suite_checked(&paths, fields.get("current_password").map(|s| s.as_bytes()), fields.get("new_password").map(|s| s.as_bytes())),
+                "update-luks" => crate::native_update_luks(&paths, &drive, required_secret(&fields, "old_password")?, required_secret(&fields, "new_password")?),
+                "update-transmission" => crate::native_update_transmission(&paths, required_secret(&fields, "new_password")?, &target_username),
+                _ => Err(KeymanError::Input("keyman-command-unknown")),
+            }
+        })()
+    };
+    let (ok, signal, mut payload) = match outcome {
+        Ok(value) => (true, None, value),
+        Err(_) if pending => (false, Some("keyman-crown-dispatch-pending-step3b"), Value::Null),
+        Err(_) => (false, Some("keyman-command-failed"), Value::Null),
+    };
+    scrub(&mut payload, "payload", &all_secrets, &mut redacted);
+    redacted.sort();
+    redacted.dedup();
+    let intent = input.0.get("intent_id").cloned().unwrap_or(Value::Null);
+    let envelope = std::mem::replace(&mut input.0, Value::Null);
+    let out = receipt(command, intent, envelope, ok, ok && command != "export", signal, payload, redacted, !pending);
+    println!("{out}");
+    if ok { 0 } else { 1 }
+}
+
+pub(crate) fn wrap_cli_receipt(command: &str, legacy_receipt: Value, target: Value, redacted_fields: &[&str]) -> Value {
+    let mut flags = Map::new();
+    for &name in redacted_fields { flags.insert(name.to_owned(), Value::String(REDACTED.to_owned())); }
+    let envelope = json!({"schema": "keyman.command.v1", "intent_id": null, "transition": command,
+                          "version": null, "timestamp": null, "target": target, "flags": flags});
+    let ok = legacy_receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let changed = ok && command != "export";
+    let mut result = receipt(command, Value::Null, envelope, ok, changed, None,
+                             legacy_receipt.clone(), redacted_fields.iter().map(|s| s.to_string()).collect(), true);
+    if let (Some(out), Some(legacy)) = (result.as_object_mut(), legacy_receipt.as_object()) {
+        for (key, value) in legacy { out.insert(key.clone(), value.clone()); }
+        if command == "newkey" { out.entry("deleted").or_insert(Value::Bool(false)); }
+    }
+    result
+}

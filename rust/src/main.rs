@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
+mod alkahest;
 mod crown;
 mod mgla;
 mod schema;
@@ -853,9 +854,22 @@ fn native_newkey_stdin(paths: &Paths, service: &str, replace: bool) -> Result<Va
     }
     parse_newkey_stdin(&input)?;
 
+    native_newkey_content(paths, service, &input, replace)
+}
+
+pub(crate) fn native_newkey_bytes(paths: &Paths, service: &str, username: &[u8], password: &[u8], replace: bool) -> Result<Value> {
+    validate_newkey_stdin_field(username)?;
+    validate_newkey_stdin_field(password)?;
+    let content = format_credentials(username, password)?;
+    native_newkey_content(paths, service, &content, replace)
+}
+
+fn native_newkey_content(paths: &Paths, service: &str, input: &[u8], replace: bool) -> Result<Value> {
+    validate_service(service, true)?;
+
     let skeleton = paths.read_skeleton()?;
     let suite = suite_password(paths, &skeleton)?;
-    let encrypted = encrypt_blob(&suite, &input)?;
+    let encrypted = encrypt_blob(&suite, input)?;
     if replace {
         paths.write_key(service, &encrypted)?;
     } else {
@@ -869,7 +883,7 @@ fn native_newkey_stdin(paths: &Paths, service: &str, replace: bool) -> Result<Va
     Ok(Value::Object(receipt))
 }
 
-fn native_delete(paths: &Paths, service: &str) -> Result<Value> {
+pub(crate) fn native_delete(paths: &Paths, service: &str) -> Result<Value> {
     validate_service(service, false)?;
     let path = paths.checked_key_path(service)?;
     let metadata =
@@ -975,7 +989,7 @@ pub(crate) fn native_write_export_to_directory(
     Ok((output, device, inode))
 }
 
-fn native_export(paths: &Paths, service: &str) -> Result<Value> {
+pub(crate) fn native_export(paths: &Paths, service: &str) -> Result<Value> {
     validate_service(service, false)?;
     let plaintext = decrypt_service_key(paths, service)?;
     let exchange = paths.exchange_directory()?;
@@ -998,7 +1012,7 @@ fn native_export(paths: &Paths, service: &str) -> Result<Value> {
     Ok(Value::Object(receipt))
 }
 
-fn native_export_scoped(paths: &Paths, service: &str) -> Result<Value> {
+pub(crate) fn native_export_scoped(paths: &Paths, service: &str) -> Result<Value> {
     validate_service(service, false)?;
     let exchange = paths.scoped_exchange_directory()?;
     let plaintext = decrypt_service_key(paths, service)?;
@@ -1093,11 +1107,11 @@ fn secret_json_field(document: &SecretJson, name: &str) -> Result<Zeroizing<Vec<
     Ok(Zeroizing::new(bytes.to_vec()))
 }
 
-fn native_rotate_suite(paths: &Paths, new_password: Option<&str>) -> Result<Value> {
+pub(crate) fn native_rotate_suite(paths: &Paths, new_password: Option<&str>) -> Result<Value> {
     native_rotate_suite_checked(paths, None, new_password.map(str::as_bytes))
 }
 
-fn native_rotate_suite_checked(
+pub(crate) fn native_rotate_suite_checked(
     paths: &Paths,
     expected_current: Option<&[u8]>,
     new_password: Option<&[u8]>,
@@ -1410,7 +1424,7 @@ fn cryptsetup_test_passphrase(
     Ok(status.success())
 }
 
-fn native_update_luks(
+pub(crate) fn native_update_luks(
     paths: &Paths,
     drive: &str,
     old_password: &str,
@@ -1772,7 +1786,7 @@ fn command_status_value(status: CommandStatus) -> Value {
     Value::Object(value)
 }
 
-fn native_update_transmission(paths: &Paths, new_password: &str, username: &str) -> Result<Value> {
+pub(crate) fn native_update_transmission(paths: &Paths, new_password: &str, username: &str) -> Result<Value> {
     validate_nonempty_field(new_password, "new password must not be empty")?;
     validate_nonempty_field(username, "username must not be empty")?;
     let _ = format_credentials(username.as_bytes(), new_password.as_bytes())?;
@@ -1826,7 +1840,7 @@ fn emit_receipt(value: Value) {
 }
 
 fn usage() -> &'static str {
-    "Usage: keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman mgla <keygen|keyline|sign|verify|license|succeed> ... | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
+    "Usage: keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman mgla <keygen|keyline|sign|verify|license|succeed> ... | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
 }
 
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
@@ -1884,6 +1898,9 @@ fn run(args: &mut [String]) -> Result<()> {
     if args.is_empty() {
         return Err(KeymanError::Usage(usage()));
     }
+    if args[0] == "alkahest" {
+        return Err(KeymanError::CrownExit(alkahest::run()));
+    }
     if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
         println!("{}", usage());
         return Ok(());
@@ -1919,7 +1936,7 @@ fn run(args: &mut [String]) -> Result<()> {
         let _ = format_credentials(drive.as_bytes(), args[3].as_bytes())?;
         let paths = Paths::from_environment()?;
         let receipt = native_update_luks(&paths, drive, &args[2], &args[3])?;
-        emit_receipt(receipt);
+        emit_receipt(alkahest::wrap_cli_receipt("update-luks", receipt, serde_json::json!({"drive": drive}), &["old_password", "new_password"]));
         return Ok(());
     }
     if args[0] == "update-transmission" {
@@ -1931,7 +1948,7 @@ fn run(args: &mut [String]) -> Result<()> {
         let _ = format_credentials(args[2].as_bytes(), args[1].as_bytes())?;
         let paths = Paths::from_environment()?;
         let receipt = native_update_transmission(&paths, &args[1], &args[2])?;
-        emit_receipt(receipt);
+        emit_receipt(alkahest::wrap_cli_receipt("update-transmission", receipt, serde_json::json!({"username": args[2]}), &["new_password"]));
         return Ok(());
     }
     let paths = Paths::from_environment()?;
@@ -1947,37 +1964,37 @@ fn run(args: &mut [String]) -> Result<()> {
     match args[0].as_str() {
         "newkey" if args.len() == 4 && args[1] == "--stdin" && args[3] == "--replace" => {
             let receipt = native_newkey_stdin(&paths, &args[2], true)?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[2]}), &["password"]));
             Ok(())
         }
         "newkey" if args.len() == 4 && args[1] == "--stdin" && args[2] == "--replace" => {
             let receipt = native_newkey_stdin(&paths, &args[3], true)?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[3]}), &["password"]));
             Ok(())
         }
         "newkey" if args.len() == 4 => {
             let receipt = native_newkey(&paths, &args[1], &args[2], &args[3])?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[1]}), &["password"]));
             Ok(())
         }
         "newkey" if args.len() == 3 && args[1] == "--stdin" => {
             let receipt = native_newkey_stdin(&paths, &args[2], false)?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[2]}), &["password"]));
             Ok(())
         }
         "export" if args.len() == 2 => {
             let receipt = native_export(&paths, &args[1])?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("export", receipt, serde_json::json!({"service": args[1]}), &[]));
             Ok(())
         }
         "export" if args.len() == 3 && args[1] == "--scoped" => {
             let receipt = native_export_scoped(&paths, &args[2])?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("export", receipt, serde_json::json!({"service": args[2]}), &[]));
             Ok(())
         }
         "delete" if args.len() == 2 => {
             let receipt = native_delete(&paths, &args[1])?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("delete", receipt, serde_json::json!({"service": args[1]}), &[]));
             Ok(())
         }
         "rotate-suite" if args.len() == 2 && args[1] == "--stdin" => {
@@ -1989,12 +2006,12 @@ fn run(args: &mut [String]) -> Result<()> {
                 Some(current.as_slice()),
                 Some(next.as_slice()),
             )?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({}), &["current_password", "new_password"]));
             Ok(())
         }
         "rotate-suite" if args.len() == 1 || args.len() == 2 => {
             let receipt = native_rotate_suite(&paths, args.get(1).map(String::as_str))?;
-            emit_receipt(receipt);
+            emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({}), if args.len() == 2 { &["new_password"] } else { &[] }));
             Ok(())
         }
         "newkey" | "export" | "delete" | "rotate-suite" => {
