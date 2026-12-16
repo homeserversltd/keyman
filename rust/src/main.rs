@@ -1845,6 +1845,30 @@ fn usage() -> &'static str {
     "Usage: keyman version | keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
 }
 
+fn subcommand_usage(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "version" => "Usage: keyman version\nPrint the binary's source version.",
+        "alkahest" => "Usage: keyman alkahest\nStdin: keyman.command.v1 JSON envelope; see `keyman schema command`.",
+        "schema" => "Usage: keyman schema [id|command]\nPrint the schema index or a named schema.",
+        "newkey" => "Usage: keyman newkey --stdin <service> [--replace]\nStdin: username=\"<user>\"\\npassword=\"<secret>\"\\n\nAlso: keyman newkey <service> <username> <password>\nStaff wrapper: cli.py keyman newkey <service> --username <user> --pword - [--replace]",
+        "export" => "Usage: keyman export <service>\n       keyman export --scoped <service>\nExport a service key to the exchange.",
+        "delete" => "Usage: keyman delete <service>\nDelete a service key.",
+        "rotate-suite" => "Usage: keyman rotate-suite [<new_password>]\n       keyman rotate-suite --stdin\nStdin for --stdin: {\"current_password\":\"...\",\"new_password\":\"...\"}",
+        "crypto" => "Usage: keyman crypto <create|reencrypt|encrypt_suite_key> <input_file>\n       keyman crypto decrypt <input_file> <output_file>\nThe crypto verbs are also available directly as keyman subcommands.",
+        "create" => "Usage: keyman create <input_file>\nAlias for keyman crypto create.",
+        "decrypt" => "Usage: keyman decrypt <input_file> <output_file>\nAlias for keyman crypto decrypt.",
+        "reencrypt" => "Usage: keyman reencrypt <input_file>\nAlias for keyman crypto reencrypt.",
+        "encrypt_suite_key" => "Usage: keyman encrypt_suite_key <input_file>\nAlias for keyman crypto encrypt_suite_key.",
+        "update-luks" => "Usage: keyman update-luks <nas|nas_backup> <old_password> <new_password>\nUpdate a LUKS drive password.",
+        "update-transmission" => "Usage: keyman update-transmission <new_password> <username>\nUpdate Transmission credentials.",
+        "key-status" => "Usage: keyman key-status [--device /dev/path]\nInspect key and device status.",
+        "create-key" => "Usage: keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition>\nStdin JSON: {\"password\":\"<new>\",\"old_vault_password\":\"<current>\",\"old_device_passwords\":{\"/dev/path\":\"<current>\"},\"planned\":false}\nSupply old_vault_password for vault/both and old_device_passwords for external/both; planned is optional.",
+        "update-key" => "Usage: keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition>\nStdin JSON: {\"current_password\":\"<current>\",\"planned\":false} (planned is optional).",
+        "admin-password" => "Usage: keyman admin-password\nStdin JSON: {\"old_password\":\"<current>\",\"new_password\":\"<new>\",\"planned\":false} (planned is optional).",
+        _ => return None,
+    })
+}
+
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
     if args.len() != 4 {
         return Err(KeymanError::Usage("invalid cleanup arguments"));
@@ -1900,6 +1924,29 @@ fn run(args: &mut [String]) -> Result<()> {
     if args.is_empty() {
         return Err(KeymanError::Usage(usage()));
     }
+    if matches!(args[0].as_str(), "--help" | "-h") && args.len() == 1 {
+        println!("{}", usage());
+        return Ok(());
+    }
+    if args[0] == "help" {
+        if args.len() == 1 {
+            println!("{}", usage());
+            return Ok(());
+        }
+        if args.len() == 2 {
+            if let Some(text) = subcommand_usage(&args[1]) {
+                println!("{text}");
+                return Ok(());
+            }
+        }
+        return Err(KeymanError::Usage(usage()));
+    }
+    if args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+        if let Some(text) = subcommand_usage(&args[0]) {
+            println!("{text}");
+            return Ok(());
+        }
+    }
     if args[0] == "version" && args.len() == 1 {
         std::hint::black_box(LIVENESS_MARKER);
         println!("{{\"binary\":\"keyman\",\"source_sha\":\"{BUILD_SOURCE_SHA}\"}}");
@@ -1907,10 +1954,6 @@ fn run(args: &mut [String]) -> Result<()> {
     }
     if args[0] == "alkahest" {
         return Err(KeymanError::CrownExit(alkahest::run()));
-    }
-    if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-        println!("{}", usage());
-        return Ok(());
     }
     if args[0] == "schema" {
         let registry = schema::SchemaRegistry::global();
