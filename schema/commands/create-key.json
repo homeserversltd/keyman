@@ -79,10 +79,10 @@
   },
   "six_lines": {
     "declared": "Caller declares create-key with keyman.command.v1 and commands/create-key.",
-    "admitted": "Native dispatch currently selects the verb and parses inputs without these schema seats; future Alkahest admission will read this seat while preserving authority and custody rules.",
+    "admitted": "keyman alkahest admits keyman.command.v1 and resolves the command through the cooked-in schema while preserving authority and custody rules.",
     "struck": "Create a vault or external device key with the selected strategy.",
     "done": "The native operation completes or reports its failure; no secret is included in the result.",
-    "received": "The caller receives the outcome; keyman.receipt.v1 is the future answered envelope, not emitted by this schema-only step.",
+    "received": "keyman alkahest emits the outcome as a secret-free keyman.receipt.v1.",
     "home": "The caller receives the secret-free result for commands/create-key; native dispatch is in rust/src/main.rs or rust/src/crown.rs."
   },
   "cli_tokens_scope": "Fixed argv tokens after the executable name; operands and flags are declared separately."

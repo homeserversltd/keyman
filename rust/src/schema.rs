@@ -41,13 +41,7 @@ impl SchemaRegistry {
         self.schemas.iter().find(|schema| schema.kind == "command" && schema.command == Some(name))
     }
 
-    #[allow(dead_code)] // Consumed by the following envelope-execution step.
     pub fn secret_fields_for(&self, command: &str) -> &'static [&'static str] {
         self.command(command).map_or(&[], |schema| schema.secret_fields)
-    }
-
-    #[allow(dead_code)] // The complete registry is exposed for the next step.
-    pub fn all(&self) -> &[CookedSchema] {
-        &self.schemas
     }
 }

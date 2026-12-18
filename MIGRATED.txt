@@ -22,17 +22,7 @@ not execute these scripts or the C helper.
 `keyman-crypto.c` and the existing `keyman-crypto` binary remain unchanged for
 field-only compatibility. Their crypto primitives are carried by Rust
 `keyman crypto create`, `decrypt`, `reencrypt`, and `encrypt_suite_key` plus the
-native encrypted-key operations. New installation builds only with
-`make -f Makefile.rust DIST_BINARY=rust/target/keyman-x86_64` and installs that
-Rust artifact as `runtime_dir/keyman`; it does not invoke the legacy Makefile,
-generic `make`, the C binary, or a shell script. Runtime copying omits Rust
-target/cache directories. The retained installer option `--no-build-crypto`
-requires an already installed executable at the declared runtime path.
-
-The installer seeds Caduceus through
-its existing `_write_encrypted_key` implementation, using the SHA-256 identity
-of raw skeleton-key bytes and the actual service-suite password; it does not
-invoke `newkey.sh` or the Rust newkey argv form.
+native encrypted-key operations.
 
 ## Byte-preservation boundary
 
