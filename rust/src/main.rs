@@ -292,7 +292,8 @@ impl Paths {
 
     fn write_key(&self, service: &str, bytes: &[u8]) -> Result<()> {
         let path = self.checked_key_path(service)?;
-        write_atomic(&path, bytes)
+        write_atomic(&path, bytes)?;
+        exchange::invalidate(self, service)
     }
 }
 
@@ -836,6 +837,7 @@ fn native_newkey_content(paths: &Paths, service: &str, input: &[u8], replace: bo
     } else {
         let target = paths.checked_key_path(service)?;
         write_new_exclusive(&target, &encrypted, "key file already exists")?;
+        exchange::invalidate(paths, service)?;
     }
 
     let mut receipt = receipt_base("newkey");
@@ -853,6 +855,7 @@ pub(crate) fn native_delete(paths: &Paths, service: &str) -> Result<Value> {
         return Err(KeymanError::Io("key file is not a regular file"));
     }
     fs::remove_file(&path).map_err(|_| KeymanError::Io("cannot delete key file"))?;
+    exchange::invalidate(paths, service)?;
     if let Some(parent) = path.parent() {
         if let Ok(directory) = File::open(parent) {
             let _ = directory.sync_all();

@@ -50,6 +50,31 @@ fn mount_kind(path: &Path) -> Result<Option<(bool, bool)>> {
     Ok(result)
 }
 
+pub(crate) fn invalidate(paths: &Paths, service: &str) -> Result<()> {
+    let _lock = lock(paths)?;
+    let directory = paths.fixed("mnt/keyexchange");
+    match fs::symlink_metadata(&directory) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => return Err(KeymanError::Io("exchange path is not a directory")),
+    }
+    if !paths.rooted && mount_kind(&directory)? != Some((true, true)) {
+        return Ok(());
+    }
+    let target = directory.join(service);
+    match fs::symlink_metadata(&target) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+            if !secure_remove_if_identity(&target, m.dev(), m.ino())? {
+                return Err(KeymanError::Io("exchange entry changed during invalidation"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => {}
+        Err(_) => return Err(KeymanError::Io("cannot inspect exchange entry")),
+    }
+    Ok(())
+}
+
 // Caller holds the exchange lock. The boolean records whether this call made
 // the scratch directory or mounted the production tmpfs.
 pub(crate) fn ensure(paths: &Paths) -> Result<(PathBuf, bool)> {
