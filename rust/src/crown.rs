@@ -1,16 +1,14 @@
 use crate::{
     decrypt_blob, decrypt_service_key, encrypt_blob, extract_quoted_field, format_credentials,
-    native_export_to_directory, native_newkey, read_regular_file, secure_remove_if_identity,
+    native_newkey, read_regular_file, secure_remove_if_identity,
     write_atomic, Paths, SecretMemfd,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::env;
-use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -1783,23 +1781,8 @@ fn create_key_operation(
     }
 }
 
-fn exchange_lock(paths: &Paths) -> std::result::Result<File, &'static str> {
-    let path = paths
-        .check_fixed_parent("root/key/skeleton.key")
-        .map_err(|_| "keyman-exchange-lock-unavailable")?;
-    let mut options = OpenOptions::new();
-    options.read(true).custom_flags(libc::O_NOFOLLOW);
-    let file = options
-        .open(path)
-        .map_err(|_| "keyman-exchange-lock-unavailable")?;
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if result != 0 {
-        return Err("keyman-exchange-lock-failed");
-    }
-    Ok(file)
-}
-
 struct ExchangeSession {
+    paths: Paths,
     directory: PathBuf,
     mounted: bool,
     export_identity: Option<(PathBuf, u64, u64)>,
@@ -1807,53 +1790,30 @@ struct ExchangeSession {
 }
 
 impl ExchangeSession {
+    // The caller holds the shared exchange lock until cleanup completes.
     fn begin(paths: &Paths) -> std::result::Result<Self, &'static str> {
-        paths
-            .ensure_directories("mnt")
-            .map_err(|_| "keyman-exchange-directory-failed")?;
-        let directory = paths.fixed("mnt/keyexchange");
-        match fs::symlink_metadata(&directory) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err("keyman-exchange-must-be-absent-at-rest"),
-        }
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-            .create(&directory)
-            .map_err(|_| "keyman-exchange-directory-failed")?;
-        let source =
-            CString::new("keyman-crown-exchange").map_err(|_| "keyman-exchange-mount-failed")?;
-        let target = CString::new(directory.as_os_str().as_encoded_bytes())
+        let (directory, mounted) = crate::exchange::ensure(paths)
             .map_err(|_| "keyman-exchange-mount-failed")?;
-        let fs_type = CString::new("tmpfs").map_err(|_| "keyman-exchange-mount-failed")?;
-        let data = CString::new("size=1m,mode=0700").map_err(|_| "keyman-exchange-mount-failed")?;
-        let result = unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                fs_type.as_ptr(),
-                (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
-                data.as_ptr().cast(),
-            )
-        };
-        if result != 0 {
-            let _ = fs::remove_dir(&directory);
-            return Err("keyman-exchange-mount-failed");
+        if crate::exchange::schedule(paths).is_err() {
+            if mounted { let _ = crate::exchange::teardown(paths, &directory); }
+            return Err("keyman-exchange-cleaner-failed");
         }
         Ok(Self {
-            directory,
-            mounted: true,
-            export_identity: None,
-            finished: false,
+            paths: Paths { root: paths.root.clone(), rooted: paths.rooted },
+            directory, mounted, export_identity: None, finished: false,
         })
     }
 
-    fn export(
-        &mut self,
-        paths: &Paths,
-        service: &str,
-    ) -> std::result::Result<Zeroizing<Vec<u8>>, &'static str> {
-        let (path, device, inode) = native_export_to_directory(paths, service, &self.directory)
+    fn export(&mut self, paths: &Paths, service: &str)
+        -> std::result::Result<Zeroizing<Vec<u8>>, &'static str> {
+        // Use a private name so a live default-export file is never replaced or
+        // destroyed by the crown's shorter-lived session.
+        let plaintext = decrypt_service_key(paths, service)
+            .map_err(|_| "keyman-exchange-export-failed")?;
+        let name = format!(".keyman-crown-{}", crate::random_hex(12)
+            .map_err(|_| "keyman-exchange-export-failed")?);
+        let path = self.directory.join(name);
+        let (device, inode) = crate::write_new_exclusive(&path, &plaintext, "exchange artifact already exists")
             .map_err(|_| "keyman-exchange-export-failed")?;
         self.export_identity = Some((path.clone(), device, inode));
         let bytes = read_regular_file(&path, MAX_KEY_FILE, "cannot read exchange key")
@@ -1866,55 +1826,37 @@ impl ExchangeSession {
         if let Some((path, device, inode)) = self.export_identity.take() {
             match secure_remove_if_identity(&path, device, inode) {
                 Ok(true) => {}
-                Ok(false) => {
-                    if path.exists() {
-                        first_error = Some("keyman-exchange-file-cleanup-failed");
-                    }
-                }
-                Err(_) => first_error = Some("keyman-exchange-file-cleanup-failed"),
+                Ok(false) if !path.exists() => {}
+                _ => first_error = Some("keyman-exchange-file-cleanup-failed"),
             }
         }
         if self.mounted {
-            let target = match CString::new(self.directory.as_os_str().as_encoded_bytes()) {
-                Ok(target) => target,
-                Err(_) => {
-                    self.finished = true;
-                    return Err(first_error.unwrap_or("keyman-exchange-unmount-failed"));
-                }
-            };
-            let unmounted = unsafe { libc::umount2(target.as_ptr(), 0) } == 0;
-            if unmounted {
-                self.mounted = false;
-            } else {
-                first_error.get_or_insert("keyman-exchange-unmount-failed");
-                if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } == 0 {
-                    self.mounted = false;
-                }
-            }
-        }
-        if !self.mounted {
-            if fs::remove_dir(&self.directory).is_err() {
-                first_error.get_or_insert("keyman-exchange-directory-cleanup-failed");
+            match crate::exchange::has_deadline(&self.paths) {
+                Ok(false) => match fs::read_dir(&self.directory) {
+                    Ok(mut entries) => {
+                        if entries.next().is_none() && crate::exchange::teardown(&self.paths, &self.directory).is_err() {
+                            first_error.get_or_insert("keyman-exchange-directory-cleanup-failed");
+                        }
+                    }
+                    Err(_) => { first_error.get_or_insert("keyman-exchange-directory-cleanup-failed"); }
+                },
+                Ok(true) => {}
+                Err(_) => { first_error.get_or_insert("keyman-exchange-deadline-invalid"); }
             }
         }
         self.finished = true;
-        match first_error {
-            Some(signal) => Err(signal),
-            None => Ok(()),
-        }
+        match first_error { Some(signal) => Err(signal), None => Ok(()) }
     }
 }
 
 impl Drop for ExchangeSession {
     fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.cleanup();
-        }
+        if !self.finished { let _ = self.cleanup(); }
     }
 }
 
 fn export_nas_password(paths: &Paths) -> std::result::Result<Zeroizing<Vec<u8>>, &'static str> {
-    let lock = exchange_lock(paths)?;
+    let lock = crate::exchange::lock(paths).map_err(|_| "keyman-exchange-lock-unavailable")?;
     let mut session = ExchangeSession::begin(paths)?;
     let result = session.export(paths, "nas").and_then(|document| {
         extract_quoted_field(&document, b"password=").map_err(|_| "keyman-exchange-export-invalid")

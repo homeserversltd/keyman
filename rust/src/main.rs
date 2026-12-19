@@ -10,12 +10,11 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 mod alkahest;
 mod crown;
+mod exchange;
 mod schema;
 
 pub const BUILD_SOURCE_SHA: &str = env!("KEYMAN_BUILD_SHA");
@@ -955,22 +954,6 @@ pub(crate) fn secure_remove_if_identity(path: &Path, device: u64, inode: u64) ->
     Ok(true)
 }
 
-fn schedule_export_cleanup(service: &str, device: u64, inode: u64) -> Result<()> {
-    let executable =
-        env::current_exe().map_err(|_| KeymanError::Io("cannot start export cleanup"))?;
-    Command::new(executable)
-        .arg("__cleanup_export")
-        .arg(service)
-        .arg(device.to_string())
-        .arg(inode.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| KeymanError::Io("cannot start export cleanup"))?;
-    Ok(())
-}
-
 pub(crate) fn native_export_to_directory(
     paths: &Paths,
     service: &str,
@@ -992,55 +975,47 @@ pub(crate) fn native_write_export_to_directory(
 }
 
 pub(crate) fn native_export(paths: &Paths, service: &str) -> Result<Value> {
+    native_export_common(paths, service, false)
+}
+
+fn native_export_common(paths: &Paths, service: &str, scoped: bool) -> Result<Value> {
     validate_service(service, false)?;
-    let plaintext = decrypt_service_key(paths, service)?;
-    let exchange = paths.exchange_directory()?;
-    let (output, device, inode) =
-        native_write_export_to_directory(service, &plaintext, &exchange)?;
-    if let Err(error) = schedule_export_cleanup(service, device, inode) {
-        let _ = secure_remove_if_identity(&output, device, inode);
+    let _lock = exchange::lock(paths)?;
+    let (directory, mounted) = exchange::ensure(paths)?;
+    if let Err(error) = exchange::schedule(paths) {
+        if mounted { let _ = exchange::teardown(paths, &directory); }
         return Err(error);
     }
-    let mut receipt = receipt_base("export");
-    receipt.insert(
-        "exchange_file".into(),
-        Value::String(output.to_string_lossy().into_owned()),
-    );
-    receipt.insert(
-        "cleanup_after_seconds".into(),
-        Value::from(CLEANUP_DELAY_SECONDS),
-    );
+    let output = directory.join(service);
+    let metadata = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&output) {
+        Ok(file) => {
+            let metadata = file.metadata().map_err(|_| KeymanError::Io("cannot inspect exchange file"))?;
+            if !metadata.is_file() { return Err(KeymanError::Io("exchange file is not regular")); }
+            metadata
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let plaintext = decrypt_service_key(paths, service)?;
+            native_write_export_to_directory(service, &plaintext, &directory)?;
+            OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&output)
+                .and_then(|f| f.metadata()).map_err(|_| KeymanError::Io("cannot inspect exchange file"))?
+        }
+        Err(_) => return Err(KeymanError::Io("cannot inspect exchange file")),
+    };
+    // Give the caller a full window even when decryption took time.
+    exchange::schedule(paths)?;
+    let mut receipt = receipt_base(if scoped { "export-scoped" } else { "export" });
+    receipt.insert("exchange_file".into(), Value::String(output.to_string_lossy().into_owned()));
+    receipt.insert("cleanup_after_seconds".into(), Value::from(CLEANUP_DELAY_SECONDS));
     receipt.insert("secret_free".into(), Value::Bool(true));
+    if scoped {
+        receipt.insert("export_device".into(), Value::from(metadata.dev()));
+        receipt.insert("export_inode".into(), Value::from(metadata.ino()));
+    }
     Ok(Value::Object(receipt))
 }
 
 pub(crate) fn native_export_scoped(paths: &Paths, service: &str) -> Result<Value> {
-    validate_service(service, false)?;
-    let exchange = paths.scoped_exchange_directory()?;
-    let plaintext = decrypt_service_key(paths, service)?;
-    let output = exchange.join(service);
-    let (device, inode) =
-        write_new_exclusive(&output, &plaintext, "exchange artifact already exists")?;
-    let mut receipt = receipt_base("export-scoped");
-    receipt.insert(
-        "exchange_file".into(),
-        Value::String(output.to_string_lossy().into_owned()),
-    );
-    receipt.insert("export_device".into(), Value::from(device));
-    receipt.insert("export_inode".into(), Value::from(inode));
-    receipt.insert("secret_free".into(), Value::Bool(true));
-    Ok(Value::Object(receipt))
-}
-
-fn cleanup_export(paths: &Paths, service: &str, device: u64, inode: u64) -> Result<()> {
-    validate_service(service, false)?;
-    thread::sleep(Duration::from_secs(CLEANUP_DELAY_SECONDS));
-    if !paths.rooted && !exchange_tmpfs_is_mounted() {
-        return Ok(());
-    }
-    let relative = format!("mnt/keyexchange/{service}");
-    let path = paths.check_fixed_parent(&relative)?;
-    secure_remove_if_identity(&path, device, inode).map(|_| ())
+    native_export_common(paths, service, true)
 }
 
 struct SecretJson(Value);
@@ -1870,17 +1845,14 @@ fn subcommand_usage(verb: &str) -> Option<&'static str> {
 }
 
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
-    if args.len() != 4 {
+    if args.len() != 2 {
         return Err(KeymanError::Usage("invalid cleanup arguments"));
     }
     let paths = Paths::from_environment()?;
-    let device = args[2]
-        .parse::<u64>()
+    let fd = args[1]
+        .parse::<i32>()
         .map_err(|_| KeymanError::Usage("invalid cleanup arguments"))?;
-    let inode = args[3]
-        .parse::<u64>()
-        .map_err(|_| KeymanError::Usage("invalid cleanup arguments"))?;
-    cleanup_export(&paths, &args[1], device, inode)
+    exchange::cleaner(&paths, fd)
 }
 
 fn run_crypto(paths: &Paths, args: &[String]) -> Result<()> {

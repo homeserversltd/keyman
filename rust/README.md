@@ -37,10 +37,12 @@ exchange directory must be an actual mounted tmpfs even under `KEYMAN_ROOT`.
 The existing argv-based `newkey SERVICE USER PASSWORD` form remains for
 compatibility.
 
-`export --scoped SERVICE` requires an actual exchange tmpfs and creates
-`exchange/SERVICE` exclusively with mode `0600`. It refuses any existing path
-and never starts a cleanup child or timer; the caller owns cleanup of its
-export. The unscoped export mode and its timer remain unchanged.
+`export SERVICE` creates or reuses Keyman's exchange tmpfs and preserves an
+existing regular service file. Each export resets the shared 15-second cleanup
+window. For transitional callers, `export --scoped SERVICE` remains available
+and uses the same exchange and cleanup timer, with device and inode in its
+receipt. In `KEYMAN_ROOT` scratch mode the exchange is a directory under that
+root; no mount is attempted.
 
 `rotate-suite --stdin` reads one bounded JSON object with `current_password`
 and `new_password`. It validates and zeroizes the document, checks the current
@@ -76,7 +78,7 @@ Each command emits one JSON object with `ok`, `operation`, `planned`, `changed`,
 - `flexible_addition` adds to the lowest free slot. If none is available, the receipt signal is `keyman-device-slots-full`.
 - External-volume changes also preserve an occupied slot 1. `update-key` first tests `current_password` from stdin against the requested device (so an invalid password is reported before a missing `nas.key`), then obtains the replacement NAS credential by decrypting `nas.key` in process.
 
-For an apply with `--target external` or `--target both`, `create-key` exports the new NAS credential in process through a locked, one-operation tmpfs exchange. It locks the skeleton-key file, creates the exchange directory with mode `0700`, mounts tmpfs, exports and reads the key, clears and unlinks the export, unmounts and removes the directory, then releases the lock. No exchange is created for a planned request, and this export does not launch the delayed-cleanup child.
+For an apply with `--target external` or `--target both`, `create-key` uses the same dedicated exchange lock and temporary exchange as `export`. It reads its own short-lived export and removes that file without disturbing other exchange files; the shared cleaner handles any active cleanup window. No exchange is created for a planned request.
 
 `admin-password` compares `old_password` in process with the service-suite credential, then re-encrypts the service records without changing their contents and rewrites `service_suite.key`. It updates only the Unix `owner` password and, when `smbpasswd` exists, the Samba `owner` password. Planned and apply receipts include an ordered, secret-free `details.steps` list naming each rewrapped service (never its value), the suite rewrite, owner password action, Samba presence/result, eligible service restarts or rooted-isolation skips, and rollback outcomes. If `chpasswd` fails, original encrypted key bytes are restored from in-memory buffers; incomplete rollback is reported. Restart failures for `ssh.service`, `sshd.service`, or `smbd.service` are reported but are not password-update failures. Root credentials, PINs, PAM files, and human identity keys are outside this operation.
 
