@@ -21,16 +21,8 @@
   },
   "flags": {
     "required": [],
-    "optional": [
-      "scoped"
-    ],
-    "fields": {
-      "scoped": {
-        "type": "boolean",
-        "required": false,
-        "default": false
-      }
-    }
+    "optional": [],
+    "fields": {}
   },
   "returns": {
     "receipt_schema": "keyman.receipt.v1"
@@ -38,7 +30,7 @@
   "six_lines": {
     "declared": "Caller declares export with keyman.command.v1 and commands/export.",
     "admitted": "keyman alkahest admits keyman.command.v1 and resolves the command through the cooked-in schema while preserving authority and custody rules.",
-    "struck": "Export a service credential through the exchange; scoped export controls its lifecycle.",
+    "struck": "Export a service credential through Keyman's ephemeral exchange with a resettable 15-second cleanup window.",
     "done": "The native operation completes or reports its failure; no secret is included in the result.",
     "received": "keyman alkahest emits the outcome as a secret-free keyman.receipt.v1.",
     "home": "The caller receives the secret-free result for commands/export; native dispatch is in rust/src/main.rs or rust/src/crown.rs."

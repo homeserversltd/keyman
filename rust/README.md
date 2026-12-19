@@ -18,7 +18,7 @@ receipt fields and add the Alkahest receipt fields for compatibility.
 ```text
 keyman newkey --stdin SERVICE
 keyman newkey --stdin SERVICE --replace
-keyman export --scoped SERVICE
+keyman export SERVICE
 keyman rotate-suite --stdin
 ```
 
@@ -33,15 +33,13 @@ buffer is zeroized.
 By default, the key is created exclusively with mode `0600`; an existing file
 or symlink is refused. The explicit `--replace` form uses the existing argv
 form's safe atomic overwrite semantics and still refuses symlinks. The
-exchange directory must be an actual mounted tmpfs even under `KEYMAN_ROOT`.
-The existing argv-based `newkey SERVICE USER PASSWORD` form remains for
+stdin form writes directly to the vault without an exchange. The existing
+argv-based `newkey SERVICE USER PASSWORD` form remains for
 compatibility.
 
 `export SERVICE` creates or reuses Keyman's exchange tmpfs and preserves an
 existing regular service file. Each export resets the shared 15-second cleanup
-window. For transitional callers, `export --scoped SERVICE` remains available
-and uses the same exchange and cleanup timer, with device and inode in its
-receipt. In `KEYMAN_ROOT` scratch mode the exchange is a directory under that
+window. In `KEYMAN_ROOT` scratch mode the exchange is a directory under that
 root; no mount is attempted.
 
 `rotate-suite --stdin` reads one bounded JSON object with `current_password`

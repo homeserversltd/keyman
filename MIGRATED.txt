@@ -10,7 +10,7 @@ not execute these scripts or the C helper.
 |---|---|
 | `keystartup.sh` | Chrysalis private birth provisioning using Rust runtime custody primitives. |
 | `newkey.sh` | Rust `keyman newkey SERVICE USER PASSWORD` compatibility form; MGLA uses the bounded `keyman newkey --stdin SERVICE` form. |
-| `exportkey.sh` | Rust `keyman export --scoped SERVICE` for one-operation exports; unscoped `keyman export SERVICE` remains field compatibility with its existing cleanup timer. |
+| `exportkey.sh` | Rust `keyman export SERVICE` with Keyman-owned ephemeral exchange and 15-second cleanup. |
 | `deletekey.sh` | Rust `keyman delete SERVICE`. |
 | `change_service_suite_key.sh` | Rust `keyman rotate-suite --stdin` with one JSON object on stdin; older Rust argv rotation forms remain compatible. |
 | `updateLuksKey.sh` | Rust `keyman update-luks <nas|nas_backup> ...` native operation. |

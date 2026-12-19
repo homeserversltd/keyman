@@ -119,7 +119,6 @@ pub(crate) fn run() -> i32 {
     let strategy = operand(&input.0, "target", "strategy");
     let username = operand(&input.0, "flags", "username");
     let replace = input.0.pointer("/flags/replace").and_then(Value::as_bool).unwrap_or(false);
-    let scoped = input.0.pointer("/flags/scoped").and_then(Value::as_bool).unwrap_or(false);
     let mut redacted = Vec::new();
     let mut all_secrets = Vec::new();
     let mut fields = BTreeMap::new();
@@ -171,7 +170,6 @@ pub(crate) fn run() -> i32 {
             let paths = Paths::from_environment()?;
             match command {
                 "newkey" => crate::native_newkey_bytes(&paths, &service, username.as_bytes(), required_secret(&fields, "password")?.as_bytes(), replace),
-                "export" if scoped => crate::native_export_scoped(&paths, &service),
                 "export" => crate::native_export(&paths, &service),
                 "delete" => crate::native_delete(&paths, &service),
                 "rotate-suite" if fields.is_empty() => crate::native_rotate_suite(&paths, None),

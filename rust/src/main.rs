@@ -232,26 +232,6 @@ impl Paths {
         Ok(path)
     }
 
-    fn scoped_exchange_directory(&self) -> Result<PathBuf> {
-        if self.rooted && self.root == Path::new("/") {
-            return Err(KeymanError::Input(
-                "KEYMAN_ROOT must not be filesystem root",
-            ));
-        }
-        let path = self.check_fixed_parent("mnt/keyexchange")?;
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|_| KeymanError::Io("cannot inspect key-exchange directory"))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(KeymanError::Io("key-exchange path is not a directory"));
-        }
-        if !exchange_tmpfs_is_mounted_at(&path) {
-            return Err(KeymanError::Io(
-                "required key-exchange tmpfs is not mounted",
-            ));
-        }
-        Ok(path)
-    }
-
     pub(crate) fn check_fixed_parent(&self, relative: &str) -> Result<PathBuf> {
         let rel = Path::new(relative);
         if rel.is_absolute()
@@ -330,25 +310,6 @@ fn exchange_tmpfs_is_mounted() -> bool {
             return false;
         };
         fields.get(4) == Some(&"/mnt/keyexchange") && fields.get(separator + 1) == Some(&"tmpfs")
-    })
-}
-
-fn exchange_tmpfs_is_mounted_at(path: &Path) -> bool {
-    let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    let expected = path
-        .to_string_lossy()
-        .replace('\\', "\\134")
-        .replace(' ', "\\040")
-        .replace('\t', "\\011");
-    mounts.lines().any(|line| {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let Some(separator) = fields.iter().position(|field| *field == "-") else {
-            return false;
-        };
-        fields.get(4).copied() == Some(expected.as_str())
-            && fields.get(separator + 1) == Some(&"tmpfs")
     })
 }
 
@@ -843,7 +804,6 @@ fn parse_newkey_stdin(input: &[u8]) -> Result<()> {
 
 fn native_newkey_stdin(paths: &Paths, service: &str, replace: bool) -> Result<Value> {
     validate_service(service, true)?;
-    let _exchange = paths.scoped_exchange_directory()?;
     let mut input = Zeroizing::new(Vec::with_capacity(MAX_NEWKEY_STDIN + 1));
     std::io::stdin()
         .lock()
@@ -975,10 +935,6 @@ pub(crate) fn native_write_export_to_directory(
 }
 
 pub(crate) fn native_export(paths: &Paths, service: &str) -> Result<Value> {
-    native_export_common(paths, service, false)
-}
-
-fn native_export_common(paths: &Paths, service: &str, scoped: bool) -> Result<Value> {
     validate_service(service, false)?;
     let _lock = exchange::lock(paths)?;
     let (directory, mounted) = exchange::ensure(paths)?;
@@ -987,7 +943,7 @@ fn native_export_common(paths: &Paths, service: &str, scoped: bool) -> Result<Va
         return Err(error);
     }
     let output = directory.join(service);
-    let metadata = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&output) {
+    match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&output) {
         Ok(file) => {
             let metadata = file.metadata().map_err(|_| KeymanError::Io("cannot inspect exchange file"))?;
             if !metadata.is_file() { return Err(KeymanError::Io("exchange file is not regular")); }
@@ -1003,19 +959,11 @@ fn native_export_common(paths: &Paths, service: &str, scoped: bool) -> Result<Va
     };
     // Give the caller a full window even when decryption took time.
     exchange::schedule(paths)?;
-    let mut receipt = receipt_base(if scoped { "export-scoped" } else { "export" });
+    let mut receipt = receipt_base("export");
     receipt.insert("exchange_file".into(), Value::String(output.to_string_lossy().into_owned()));
     receipt.insert("cleanup_after_seconds".into(), Value::from(CLEANUP_DELAY_SECONDS));
     receipt.insert("secret_free".into(), Value::Bool(true));
-    if scoped {
-        receipt.insert("export_device".into(), Value::from(metadata.dev()));
-        receipt.insert("export_inode".into(), Value::from(metadata.ino()));
-    }
     Ok(Value::Object(receipt))
-}
-
-pub(crate) fn native_export_scoped(paths: &Paths, service: &str) -> Result<Value> {
-    native_export_common(paths, service, true)
 }
 
 struct SecretJson(Value);
@@ -1817,7 +1765,7 @@ fn emit_receipt(value: Value) {
 }
 
 fn usage() -> &'static str {
-    "Usage: keyman version | keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export --scoped <service> | keyman rotate-suite --stdin (JSON stdin) | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
+    "Usage: keyman version | keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export <service> | keyman rotate-suite --stdin (JSON stdin) | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
 }
 
 fn subcommand_usage(verb: &str) -> Option<&'static str> {
@@ -1826,7 +1774,7 @@ fn subcommand_usage(verb: &str) -> Option<&'static str> {
         "alkahest" => "Usage: keyman alkahest\nStdin: keyman.command.v1 JSON envelope; see `keyman schema command`.",
         "schema" => "Usage: keyman schema [id|command]\nPrint the schema index or a named schema.",
         "newkey" => "Usage: keyman newkey --stdin <service> [--replace]\nStdin: username=\"<user>\"\\npassword=\"<secret>\"\\n\nAlso: keyman newkey <service> <username> <password>\nStaff wrapper: cli.py keyman newkey <service> --username <user> --pword - [--replace]",
-        "export" => "Usage: keyman export <service>\n       keyman export --scoped <service>\nExport a service key to the exchange.",
+        "export" => "Usage: keyman export <service>\nExport a service key to the exchange.",
         "delete" => "Usage: keyman delete <service>\nDelete a service key.",
         "rotate-suite" => "Usage: keyman rotate-suite [<new_password>]\n       keyman rotate-suite --stdin\nStdin for --stdin: {\"current_password\":\"...\",\"new_password\":\"...\"}",
         "crypto" => "Usage: keyman crypto <create|reencrypt|encrypt_suite_key> <input_file>\n       keyman crypto decrypt <input_file> <output_file>\nThe crypto verbs are also available directly as keyman subcommands.",
@@ -2003,11 +1951,6 @@ fn run(args: &mut [String]) -> Result<()> {
         "export" if args.len() == 2 => {
             let receipt = native_export(&paths, &args[1])?;
             emit_receipt(alkahest::wrap_cli_receipt("export", receipt, serde_json::json!({"service": args[1]}), &[]));
-            Ok(())
-        }
-        "export" if args.len() == 3 && args[1] == "--scoped" => {
-            let receipt = native_export_scoped(&paths, &args[2])?;
-            emit_receipt(alkahest::wrap_cli_receipt("export", receipt, serde_json::json!({"service": args[2]}), &[]));
             Ok(())
         }
         "delete" if args.len() == 2 => {
