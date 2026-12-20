@@ -1767,32 +1767,93 @@ fn emit_receipt(value: Value) {
     println!("{value}");
 }
 
-fn usage() -> &'static str {
-    "Usage: keyman version | keyman alkahest (keyman.command.v1 JSON stdin) | keyman schema [id|command] | keyman <newkey|export|delete|rotate-suite> ... | keyman newkey --stdin <service> [--replace] (credential body on stdin) | keyman export <service> | keyman rotate-suite --stdin (JSON stdin) | keyman crypto <create|reencrypt|encrypt_suite_key> <input_file> | keyman crypto decrypt <input_file> <output_file> | keyman update-luks <nas|nas_backup> <old_password> <new_password> | keyman update-transmission <new_password> <username> | keyman key-status [--device /dev/path] | keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition> (JSON stdin) | keyman admin-password (JSON stdin)"
+fn root_options() -> Vec<&'static str> {
+    let mut verbs: Vec<_> = schema::SchemaRegistry::global().commands()
+        .filter_map(|entry| entry.command).collect();
+    verbs.extend(["version", "schema", "alkahest", "crypto"]);
+    verbs
 }
 
-fn subcommand_usage(verb: &str) -> Option<&'static str> {
-    Some(match verb {
-        "version" => "Usage: keyman version\nPrint the binary's source version.",
-        "alkahest" => "Usage: keyman alkahest\nStdin: keyman.command.v1 JSON envelope; see `keyman schema command`.",
-        "schema" => "Usage: keyman schema [id|command]\nPrint the schema index or a named schema.",
-        "newkey" => "Usage: keyman newkey --stdin <service> [--replace]\nStdin: username=\"<user>\"\\npassword=\"<secret>\"\\n\nAlso: keyman newkey <service> <username> <password>\nStaff wrapper: cli.py keyman newkey <service> --username <user> --pword - [--replace]",
-        "export" => "Usage: keyman export <service>\nExport a service key to the exchange.",
-        "delete" => "Usage: keyman delete <service>\nDelete a service key.",
-        "rotate-suite" => "Usage: keyman rotate-suite [<new_password>]\n       keyman rotate-suite --stdin\nStdin for --stdin: {\"current_password\":\"...\",\"new_password\":\"...\"}",
-        "crypto" => "Usage: keyman crypto <create|reencrypt|encrypt_suite_key> <input_file>\n       keyman crypto decrypt <input_file> <output_file>\nThe crypto verbs are also available directly as keyman subcommands.",
-        "create" => "Usage: keyman create <input_file>\nAlias for keyman crypto create.",
-        "decrypt" => "Usage: keyman decrypt <input_file> <output_file>\nAlias for keyman crypto decrypt.",
-        "reencrypt" => "Usage: keyman reencrypt <input_file>\nAlias for keyman crypto reencrypt.",
-        "encrypt_suite_key" => "Usage: keyman encrypt_suite_key <input_file>\nAlias for keyman crypto encrypt_suite_key.",
-        "update-luks" => "Usage: keyman update-luks <nas|nas_backup> <old_password> <new_password>\nUpdate a LUKS drive password.",
-        "update-transmission" => "Usage: keyman update-transmission <new_password> <username>\nUpdate Transmission credentials.",
-        "key-status" => "Usage: keyman key-status [--device /dev/path]\nInspect key and device status.",
-        "create-key" => "Usage: keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition>\nStdin JSON: {\"password\":\"<new>\",\"old_vault_password\":\"<current>\",\"old_device_passwords\":{\"/dev/path\":\"<current>\"},\"planned\":false}\nSupply old_vault_password for vault/both and old_device_passwords for external/both; planned is optional.",
-        "update-key" => "Usage: keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition>\nStdin JSON: {\"current_password\":\"<current>\",\"planned\":false} (planned is optional).",
-        "admin-password" => "Usage: keyman admin-password\nStdin JSON: {\"old_password\":\"<current>\",\"new_password\":\"<new>\",\"planned\":false} (planned is optional).",
-        _ => return None,
-    })
+fn print_root_help() {
+    println!("Keyman manages service credentials and encrypted-volume keys.\nUse protected standard input for secrets.\n\nCommands:");
+    for row in root_options().chunks(4) {
+        println!("  {}", row.join("  "));
+    }
+    println!("\nExamples:\n  keyman version\n  keyman schema\n  keyman newkey --help");
+}
+
+fn print_wrapped(text: &str) {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.len() + 1 + word.len() > 78 {
+            println!("{line}");
+            line.clear();
+        }
+        if !line.is_empty() { line.push(' '); }
+        line.push_str(word);
+    }
+    if !line.is_empty() { println!("{line}"); }
+}
+
+fn print_help(verb: &str) -> bool {
+    let registry = schema::SchemaRegistry::global();
+    if let Some(entry) = registry.command(verb) {
+        let doc: Value = serde_json::from_str(entry.json).expect("cooked command schema");
+        let description = doc["six_lines"]["struck"].as_str().unwrap_or("Keyman command.");
+        let targets = doc["target"]["fields"].as_object().map(|v| v.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        let fields = doc["flags"]["fields"].as_object().map(|v| v.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        let command = entry.command.expect("command schema has a command");
+        let required = doc["target"]["required"].as_array();
+        let first_target = required.and_then(|v| v.first()).and_then(Value::as_str).unwrap_or("target");
+        let example = match command {
+            "newkey" => format!("keyman {command} <{first_target}> --stdin"),
+            "rotate-suite" => format!("keyman {command} --stdin"),
+            "admin-password" => format!("keyman {command} < payload.json"),
+            "update-luks" | "update-transmission" => "keyman alkahest < envelope.json".into(),
+            "export" | "delete" => format!("keyman {command} <{first_target}>"),
+            "key-status" => format!("keyman {command}"),
+            "create-key" | "update-key" => {
+                let mut invocation = format!("keyman {command}");
+                if let Some(required) = required {
+                    for name in required.iter().filter_map(Value::as_str) {
+                        let value = doc["target"]["fields"][name]["enum"].as_array()
+                            .and_then(|v| v.first()).and_then(Value::as_str).unwrap_or("/dev/path");
+                        invocation.push_str(&format!(" --{name} {value}"));
+                    }
+                }
+                invocation.push_str(" < payload.json");
+                invocation
+            }
+            _ => format!("keyman schema {}", entry.id),
+        };
+        print_wrapped(description);
+        println!("Secrets belong on protected input.\n\nTargets: {}", if targets.is_empty() { "(none)".into() } else { targets.join(", ") });
+        if let Some(declarations) = doc["target"]["fields"].as_object() {
+            for (name, declaration) in declarations {
+                if let Some(values) = declaration["enum"].as_array() {
+                    let values: Vec<_> = values.iter().filter_map(Value::as_str).collect();
+                    println!("  {name}: {}", values.join(" | "));
+                }
+            }
+        }
+        println!("Envelope fields: {}\n\nExamples:\n  {example}\n  keyman schema {}", if fields.is_empty() { "(none)".into() } else { fields.join(", ") }, entry.id);
+        return true;
+    }
+    let text = match verb {
+        "version" => "Print the binary source version.\nChanges nothing.\n\nOptions: (none)\n\nExample: keyman version",
+        "schema" => "Inspect the embedded schemas.\nChanges nothing.\n\nOptions: schema id or command\n\nExamples:\n  keyman schema\n  keyman schema keyman.command.v1",
+        "alkahest" => "Read a Keyman command envelope from standard input.\nThe selected transition may change state.\n\nInput: keyman.command.v1 JSON\n\nExamples:\n  keyman alkahest < envelope.json\n  keyman schema keyman.command.v1",
+        "crypto" => "ABI v1 crypto compatibility interface.\nUses input files and existing vault paths.\n\nVerbs: create  decrypt  reencrypt  encrypt_suite_key\n\nExamples:\n  keyman crypto create input_file\n  keyman crypto decrypt input_file output_file",
+        "create" | "decrypt" | "reencrypt" | "encrypt_suite_key" => "ABI v1 crypto compatibility verb.\nUses input files and existing vault paths.\n\nVerbs: create  decrypt  reencrypt  encrypt_suite_key\n\nExample: keyman crypto --help",
+        _ => return false,
+    };
+    println!("{text}");
+    true
+}
+
+fn usage_refusal(operation: &str, token: &str, options: Vec<&str>, next: String) -> Result<()> {
+    println!("{}", serde_json::json!({"ok": false, "line": "declared", "operation": operation, "offending_token": token, "valid_options": options, "next_commands": [next]}));
+    Err(KeymanError::CrownExit(2))
 }
 
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
@@ -1845,29 +1906,73 @@ fn run(args: &mut [String]) -> Result<()> {
         return run_internal_cleanup(args);
     }
     if args.is_empty() {
-        return Err(KeymanError::Usage(usage()));
+        print_root_help();
+        return Ok(());
     }
     if matches!(args[0].as_str(), "--help" | "-h") && args.len() == 1 {
-        println!("{}", usage());
+        print_root_help();
         return Ok(());
     }
     if args[0] == "help" {
         if args.len() == 1 {
-            println!("{}", usage());
+            print_root_help();
             return Ok(());
         }
-        if args.len() == 2 {
-            if let Some(text) = subcommand_usage(&args[1]) {
-                println!("{text}");
-                return Ok(());
-            }
+        if args.len() == 2 && print_help(&args[1]) {
+            return Ok(());
         }
-        return Err(KeymanError::Usage(usage()));
+        return usage_refusal("help", &args[1], root_options(), "keyman --help".into());
     }
     if args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
-        if let Some(text) = subcommand_usage(&args[0]) {
-            println!("{text}");
+        if print_help(&args[0]) {
             return Ok(());
+        }
+    }
+    let registry = schema::SchemaRegistry::global();
+    if !root_options().contains(&args[0].as_str())
+        && !matches!(args[0].as_str(), "create" | "decrypt" | "reencrypt" | "encrypt_suite_key") {
+        return usage_refusal("keyman", &args[0], root_options(), "keyman --help".into());
+    }
+    if args[0] == "schema" && (args.len() > 2 || (args.len() == 2 && registry.get(&args[1]).is_none())) {
+        let token = if args.len() > 2 { &args[2] } else { &args[1] };
+        return usage_refusal("schema", token, registry.names().collect(), "keyman schema".into());
+    }
+    if matches!(args[0].as_str(), "version" | "alkahest") && args.len() != 1 {
+        return usage_refusal(&args[0], &args[1], vec![], format!("keyman {} --help", args[0]));
+    }
+    if matches!(args[0].as_str(), "export" | "delete") && (args.len() != 2 || args[1].starts_with('-')) {
+        let token = args.get(1).map(String::as_str).unwrap_or("<missing service>");
+        return usage_refusal(&args[0], token, vec!["<service>"], format!("keyman {} --help", args[0]));
+    }
+    if matches!(args[0].as_str(), "create-key" | "update-key" | "key-status") {
+        let expected: &[&str] = match args[0].as_str() {
+            "create-key" => &["--target", "--strategy"],
+            "update-key" => &["--device", "--strategy"],
+            _ => &["--device"],
+        };
+        let valid = if args[0] == "key-status" {
+            args.len() == 1 || (args.len() == 3 && args[1] == expected[0])
+        } else {
+            args.len() == 5 && args[1] == expected[0] && args[3] == expected[1]
+        };
+        if !valid {
+            let token = args.iter().skip(1).find(|s| s.starts_with('-') && !expected.contains(&s.as_str()))
+                .or_else(|| args.last().filter(|_| args.len() > 1)).map(String::as_str).unwrap_or("<missing arguments>");
+            return usage_refusal(&args[0], token, expected.to_vec(), format!("keyman {} --help", args[0]));
+        }
+    }
+    if args[0] == "admin-password" && args.len() != 1 {
+        return usage_refusal("admin-password", "<redacted-secret-arg>", vec![], "keyman admin-password --help".into());
+    }
+    if matches!(args[0].as_str(), "newkey" | "rotate-suite" | "update-luks" | "update-transmission") {
+        let valid = match args[0].as_str() {
+            "newkey" => args.len() == 4 || (args.len() == 3 && (args[1] == "--stdin" || args[2] == "--stdin")),
+            "rotate-suite" => args.len() <= 2,
+            "update-luks" => args.len() == 4,
+            _ => args.len() == 3,
+        };
+        if !valid {
+            return usage_refusal(&args[0], "<redacted-secret-arg>", vec![], format!("keyman {} --help", args[0]));
         }
     }
     if args[0] == "version" && args.len() == 1 {
@@ -1951,6 +2056,11 @@ fn run(args: &mut [String]) -> Result<()> {
             emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[2]}), &["password"]));
             Ok(())
         }
+        "newkey" if args.len() == 3 && args[2] == "--stdin" => {
+            let receipt = native_newkey_stdin(&paths, &args[1], false)?;
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[1]}), &["password"]));
+            Ok(())
+        }
         "export" if args.len() == 2 => {
             let receipt = native_export(&paths, &args[1])?;
             emit_receipt(alkahest::wrap_cli_receipt("export", receipt, serde_json::json!({"service": args[1]}), &[]));
@@ -1981,7 +2091,7 @@ fn run(args: &mut [String]) -> Result<()> {
         "newkey" | "export" | "delete" | "rotate-suite" => {
             Err(KeymanError::Usage("invalid arguments"))
         }
-        _ => Err(KeymanError::Usage(usage())),
+        _ => Err(KeymanError::Usage("invalid arguments")),
     }
 }
 

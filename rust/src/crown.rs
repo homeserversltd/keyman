@@ -1507,6 +1507,9 @@ impl<'a> CreateKeyPasswords<'a> {
 }
 
 fn create_key(args: &[String]) -> Value {
+    if let Err(signal) = parse_create_args(args) {
+        return failure_receipt("create-key", false, false, signal, json!({}));
+    }
     let document = match read_secret_document() {
         Ok(document) => document,
         Err(signal) => return failure_receipt("create-key", false, false, signal, json!({})),
@@ -1873,6 +1876,9 @@ fn export_nas_password(paths: &Paths) -> std::result::Result<Zeroizing<Vec<u8>>,
 }
 
 fn update_key(args: &[String]) -> Value {
+    if let Err(signal) = parse_update_args(args) {
+        return failure_receipt("update-key", false, false, signal, json!({}));
+    }
     let document = match read_secret_document() {
         Ok(document) => document,
         Err(signal) => return failure_receipt("update-key", false, false, signal, json!({})),
@@ -2257,6 +2263,9 @@ fn restart_units(paths: &Paths) -> Value {
 }
 
 fn admin_password(args: &[String]) -> Value {
+    if args.len() != 1 {
+        return failure_receipt("admin-password", false, false, "keyman-admin-password-usage-invalid", json!({}));
+    }
     let document = match read_secret_document() {
         Ok(document) => document,
         Err(signal) => return failure_receipt("admin-password", false, false, signal, json!({})),

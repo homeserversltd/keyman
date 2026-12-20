@@ -16,10 +16,9 @@
     "required": [
       "schema",
       "intent_id",
-      "transition",
-      "version",
-      "timestamp"
+      "transition"
     ],
+    "diagnostic_history": ["version", "timestamp"],
     "fields": {
       "schema": {
         "type": "string",
@@ -45,13 +44,11 @@
   },
   "rooms": {
     "kernel": {
-      "description": "Frozen five-field kernel",
+      "description": "Required kernel and optional diagnostic history",
       "required": [
         "schema",
         "intent_id",
-        "transition",
-        "version",
-        "timestamp"
+        "transition"
       ]
     },
     "routine": {

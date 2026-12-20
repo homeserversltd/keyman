@@ -41,6 +41,14 @@ impl SchemaRegistry {
         self.schemas.iter().find(|schema| schema.kind == "command" && schema.command == Some(name))
     }
 
+    pub fn commands(&self) -> impl Iterator<Item = &CookedSchema> {
+        self.schemas.iter().filter(|schema| schema.kind == "command")
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.schemas.iter().map(|schema| schema.id)
+    }
+
     pub fn secret_fields_for(&self, command: &str) -> &'static [&'static str] {
         self.command(command).map_or(&[], |schema| schema.secret_fields)
     }

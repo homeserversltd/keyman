@@ -79,7 +79,8 @@ fn main() {
         assert!(doc.is_object(), "{id}: schema document must be an object");
         if id == "keyman.command.v1" {
             assert_eq!(doc.get("schema").and_then(Value::as_str), Some(id), "{id}: schema identity mismatch");
-            require_members(&doc["kernel"]["required"], &["schema", "intent_id", "transition", "version", "timestamp"], id);
+            assert_eq!(doc["kernel"]["required"], serde_json::json!(["schema", "intent_id", "transition"]), "{id}: invalid required kernel");
+            assert_eq!(doc["kernel"]["diagnostic_history"], serde_json::json!(["version", "timestamp"]), "{id}: invalid diagnostic history");
             found_command_parent = true;
         }
         if id == "keyman.receipt.v1" {
