@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-aes = "=0.8.4"
+aes = { version = "=0.8.4", features = ["zeroize"] }
+aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
+argon2 = { version = "=0.5.3", features = ["zeroize"] }
 cbc = "=0.1.2"
 getrandom = "=0.2.15"
 libc = "=0.2.158"

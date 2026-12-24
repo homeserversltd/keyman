@@ -1,5 +1,5 @@
 use crate::{
-    decrypt_blob, decrypt_service_key, encrypt_blob, extract_quoted_field, format_credentials,
+    decrypt_blob, decrypt_service_key, extract_quoted_field, format_credentials,
     native_newkey, read_regular_file, secure_remove_if_identity,
     write_atomic, Paths, SecretMemfd,
 };
@@ -2047,6 +2047,8 @@ fn prepare_rewrap(
         .map_err(|_| "keyman-service-suite-unavailable")?;
     let suite_encrypted = read_regular_file(&suite_path, MAX_KEY_FILE, "cannot read service suite")
         .map_err(|_| "keyman-service-suite-unavailable")?;
+    let suite_schema = crate::inspect_blob_schema(&suite_encrypted)
+        .map_err(|_| "keyman-service-suite-invalid")?;
     let skeleton = paths
         .read_skeleton()
         .map_err(|_| "keyman-service-suite-unavailable")?;
@@ -2098,8 +2100,8 @@ fn prepare_rewrap(
         let old = read_regular_file(&path, MAX_KEY_FILE, "cannot read service key")
             .map_err(|_| "keyman-service-key-observation-failed")?;
         let plaintext = decrypt_blob(current, &old).map_err(|_| "keyman-service-key-invalid")?;
-        let encrypted =
-            encrypt_blob(new, &plaintext).map_err(|_| "keyman-service-key-rewrap-failed")?;
+        let encrypted = crate::encrypt_blob_for_schema(suite_schema, new, &plaintext)
+            .map_err(|_| "keyman-service-key-rewrap-failed")?;
         updates.push(RewrapUpdate {
             path,
             old: Zeroizing::new(old),
@@ -2108,8 +2110,9 @@ fn prepare_rewrap(
     }
     let new_suite_content = format_credentials(b"service_suite", new)
         .map_err(|_| "keyman-service-suite-rewrap-failed")?;
-    let encrypted_suite = encrypt_blob(&skeleton, &new_suite_content)
-        .map_err(|_| "keyman-service-suite-rewrap-failed")?;
+    let encrypted_suite =
+        crate::encrypt_blob_for_schema(suite_schema, &skeleton, &new_suite_content)
+            .map_err(|_| "keyman-service-suite-rewrap-failed")?;
     updates.push(RewrapUpdate {
         path: suite_path,
         old: Zeroizing::new(suite_encrypted),
@@ -2404,6 +2407,35 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             json!({ "steps": steps }),
         );
     }
+    let vault_guard = if planned {
+        None
+    } else {
+        match crate::exchange::vault_lock(paths) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                let steps = admin_steps(
+                    paths,
+                    &[],
+                    &[],
+                    "not_attempted",
+                    "not_attempted",
+                    "not_attempted",
+                    if samba_available { "not_attempted" } else { "absent" },
+                    None,
+                    "not_attempted",
+                    None,
+                    false,
+                );
+                return failure_receipt(
+                    "admin-password",
+                    planned,
+                    false,
+                    "keyman-vault-lock-unavailable",
+                    json!({ "steps": steps }),
+                );
+            }
+        }
+    };
     let updates = match prepare_rewrap(paths, old.as_bytes(), new.as_bytes()) {
         Ok(updates) => updates,
         Err(signal) => {
@@ -2606,6 +2638,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             }),
         );
     }
+    drop(vault_guard);
     let samba = match run_smbpasswd(paths, new) {
         Ok(None) => "absent",
         Ok(Some(true)) => "updated",

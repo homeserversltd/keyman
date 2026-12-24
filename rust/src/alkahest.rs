@@ -115,6 +115,14 @@ pub(crate) fn run() -> i32 {
     let device_present = input.0.pointer("/target/device").and_then(Value::as_str).is_some();
     let invalid_status_device = command == "key-status" && input.0.pointer("/target/device")
         .is_some_and(|value| !value.is_null() && !value.is_string());
+    let invalid_upgrade_schema_fields = command == "upgrade-schema"
+        && (input.0.pointer("/target/service")
+            .is_some_and(|value| !value.is_null() && !value.is_string())
+            || input.0.pointer("/flags/planned")
+                .is_some_and(|value| !value.is_null() && !value.is_boolean()));
+    let upgrade_schema_service = input.0.pointer("/target/service").and_then(Value::as_str)
+        .map(|service| Zeroizing::new(service.to_owned()));
+    let upgrade_schema_planned = input.0.pointer("/flags/planned").and_then(Value::as_bool).unwrap_or(false);
     let device = operand(&input.0, "target", "device");
     let strategy = operand(&input.0, "target", "strategy");
     let username = operand(&input.0, "flags", "username");
@@ -152,7 +160,9 @@ pub(crate) fn run() -> i32 {
     // Keep operation inputs in zeroizing memory before scrubbing colliding envelope values.
     scrub(&mut input.0, "", &all_secrets, &mut redacted);
     let crown = matches!(command, "key-status" | "create-key" | "update-key" | "admin-password");
-    let outcome = if invalid_secret || invalid_status_device {
+    let outcome = if invalid_upgrade_schema_fields {
+        Err(KeymanError::Input("invalid command field"))
+    } else if invalid_secret || invalid_status_device {
         Err(KeymanError::Input("invalid secret field"))
     } else if crown {
         let flags = crown_flags.0.as_object().expect("object flags");
@@ -176,6 +186,11 @@ pub(crate) fn run() -> i32 {
                 "rotate-suite" => crate::native_rotate_suite_checked(&paths, fields.get("current_password").map(|s| s.as_bytes()), fields.get("new_password").map(|s| s.as_bytes())),
                 "update-luks" => crate::native_update_luks(&paths, &drive, required_secret(&fields, "old_password")?, required_secret(&fields, "new_password")?),
                 "update-transmission" => crate::native_update_transmission(&paths, required_secret(&fields, "new_password")?, &target_username),
+                "upgrade-schema" => crate::native_upgrade_schema(
+                    &paths,
+                    upgrade_schema_planned,
+                    upgrade_schema_service.as_ref().map(|service| service.as_str()),
+                ),
                 _ => Err(KeymanError::Input("keyman-command-unknown")),
             }
         })()
@@ -187,7 +202,16 @@ pub(crate) fn run() -> i32 {
             value.get("firstMissingSignal").and_then(Value::as_str).map(str::to_owned),
             value.get("details").cloned().unwrap_or(Value::Null),
         ),
-        Ok(value) => (true, Value::Bool(command != "export"), None, value),
+        Ok(value) => (
+            true,
+            value.get("changed").cloned().unwrap_or_else(|| Value::Bool(command != "export")),
+            None,
+            value,
+        ),
+        Err(KeymanError::Io("schema upgrade failed and rollback was incomplete")) => (
+            false, Value::Bool(true), Some("keyman-schema-upgrade-rollback-incomplete".to_owned()),
+            json!({"rollback_complete": false, "secret_free": true}),
+        ),
         Err(_) => (false, Value::Null, Some("keyman-command-failed".to_owned()), Value::Null),
     };
     scrub(&mut payload, "payload", &all_secrets, &mut redacted);
@@ -201,7 +225,8 @@ pub(crate) fn run() -> i32 {
     redacted.dedup();
     let intent = input.0.get("intent_id").cloned().unwrap_or(Value::Null);
     let envelope = std::mem::replace(&mut input.0, Value::Null);
-    let out = receipt(command, intent, envelope, ok, changed, signal.as_deref(), payload, redacted, !(invalid_secret || invalid_status_device));
+    let out = receipt(command, intent, envelope, ok, changed, signal.as_deref(), payload, redacted,
+                      !(invalid_secret || invalid_status_device || invalid_upgrade_schema_fields));
     println!("{out}");
     if ok { 0 } else { 1 }
 }

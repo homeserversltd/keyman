@@ -32,6 +32,19 @@ pub(crate) fn lock(paths: &Paths) -> Result<File> {
     }
 }
 
+pub(crate) fn vault_lock(paths: &Paths) -> Result<File> {
+    let file = lock_file(paths, "keyman-vault.lock")?;
+    if file.metadata().map_err(|_| KeymanError::Io("cannot inspect vault lock"))?.permissions().mode() & 0o7777 != 0o600 {
+        return Err(KeymanError::Io("vault lock has unsafe permissions"));
+    }
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 { return Ok(file); }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(KeymanError::Io("cannot acquire vault lock"));
+        }
+    }
+}
+
 // Report the topmost mount at the exact path, not a containing filesystem.
 fn mount_kind(path: &Path) -> Result<Option<(bool, bool)>> {
     let mounts = fs::read_to_string("/proc/self/mountinfo")
