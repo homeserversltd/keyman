@@ -1,0 +1,47 @@
+{
+  "schema": "keyman.command.v1",
+  "path": "commands/upgrade-schema",
+  "command": "upgrade-schema",
+  "group": "vault",
+  "cli_tokens": [
+    "upgrade-schema"
+  ],
+  "mutation_allowed": true,
+  "target": {
+    "required": [],
+    "optional": [
+      "service"
+    ],
+    "fields": {
+      "service": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "flags": {
+    "required": [],
+    "optional": [
+      "planned"
+    ],
+    "fields": {
+      "planned": {
+        "type": "boolean",
+        "required": false,
+        "secret": false
+      }
+    }
+  },
+  "returns": {
+    "receipt_schema": "keyman.receipt.v1"
+  },
+  "six_lines": {
+    "declared": "Caller declares upgrade-schema with keyman.command.v1 and commands/upgrade-schema, optionally selecting a service and planned mode.",
+    "admitted": "keyman alkahest admits the command through the cooked-in schema, validating target and flags and refusing symlinks, non-regular files, and unknown headers before writing.",
+    "struck": "Inspect the service_suite.key schema root; on apply, upgrade service_suite.key first and flow down to selected v1 service keys.",
+    "done": "Commit atomically with full rollback on error, verify round-trip decryption in memory, and leave already-v2 keys unchanged without touching /mnt/keyexchange.",
+    "received": "keyman alkahest emits a secret-free keyman.receipt.v1 reporting the vault and target schema, suite, upgrade and planned outcomes.",
+    "home": "The caller reads the secret-free receipt and final_receipt.changed; subsequent native writes follow the schema of service_suite.key."
+  },
+  "cli_tokens_scope": "Fixed argv tokens after the executable name; operands and flags are declared separately."
+}

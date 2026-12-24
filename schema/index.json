@@ -40,6 +40,12 @@
       "command": "rotate-suite"
     },
     {
+      "id": "commands/upgrade-schema",
+      "path": "commands/upgrade-schema.json",
+      "kind": "command",
+      "command": "upgrade-schema"
+    },
+    {
       "id": "commands/key-status",
       "path": "commands/key-status.json",
       "kind": "command",
