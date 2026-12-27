@@ -4,11 +4,13 @@ use crate::{
     write_atomic, Paths, SecretMemfd,
 };
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -2213,6 +2215,158 @@ fn run_smbpasswd(paths: &Paths, password: &str) -> std::result::Result<Option<bo
     Ok(Some(ok))
 }
 
+fn sunshine_state_path(paths: &Paths) -> PathBuf {
+    paths.fixed("home/owner/.config/sunshine/sunshine_state.json")
+}
+
+fn fd_path(file: &fs::File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn sunshine_directory(paths: &Paths, path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let mut directory = options.open(&paths.root)?;
+    let relative = path.strip_prefix(&paths.root).expect("fixed Sunshine path");
+    for component in relative.parent().expect("Sunshine state parent").components() {
+        directory = options.open(fd_path(&directory).join(component))?;
+    }
+    Ok(directory)
+}
+
+fn sunshine_status_before_update(paths: &Paths, status: &'static str) -> &'static str {
+    let path = sunshine_state_path(paths);
+    match sunshine_directory(paths, &path)
+        .and_then(|dir| fs::symlink_metadata(fd_path(&dir).join("sunshine_state.json")))
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
+        _ => status,
+    }
+}
+
+fn sunshine_salt() -> std::result::Result<String, getrandom::Error> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut salt = String::with_capacity(16);
+    while salt.len() < 16 {
+        let mut bytes = [0; 16];
+        getrandom::getrandom(&mut bytes)?;
+        for byte in bytes.into_iter().filter(|&byte| byte < 248) {
+            salt.push(char::from(ALPHABET[usize::from(byte) % ALPHABET.len()]));
+            if salt.len() == 16 {
+                break;
+            }
+        }
+    }
+    Ok(salt)
+}
+
+fn replace_sunshine_state(
+    path: &Path,
+    original: &fs::Metadata,
+    state: &Map<String, Value>,
+) -> std::io::Result<()> {
+    let suffix = crate::random_hex(16).map_err(|_| std::io::Error::other("no temp name"))?;
+    let temp = path.with_file_name(format!(".keyman-sunshine-{suffix}.tmp"));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let created = file.metadata()?;
+    let same_file = |name: &Path, expected: &fs::Metadata| {
+        fs::symlink_metadata(name).is_ok_and(|m| {
+            m.is_file() && m.dev() == expected.dev() && m.ino() == expected.ino()
+        })
+    };
+    let result = (|| {
+        serde_json::to_writer(&mut file, state)?;
+        if unsafe { libc::geteuid() } == 0
+            && unsafe { libc::fchown(file.as_raw_fd(), original.uid(), original.gid()) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let owner = file.metadata()?;
+        if (owner.uid(), owner.gid()) != (original.uid(), original.gid()) {
+            return Err(std::io::Error::other("Sunshine state ownership changed"));
+        }
+        file.set_permissions(original.permissions())?;
+        if file.metadata()?.mode() != original.mode() {
+            return Err(std::io::Error::other("Sunshine state permissions changed"));
+        }
+        file.sync_all()?;
+        if !same_file(path, original) || !same_file(&temp, &created) {
+            return Err(std::io::Error::other("Sunshine state path changed"));
+        }
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() && same_file(&temp, &created) {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn update_sunshine_state(paths: &Paths, password: &str) -> Option<bool> {
+    use std::io::ErrorKind::NotFound;
+
+    let path = sunshine_state_path(paths);
+    let directory = match sunshine_directory(paths, &path) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == NotFound => return None,
+        Err(_) => return Some(false),
+    };
+    // Pin every parent directory; an owner-controlled symlink must not redirect root's I/O.
+    let path = fd_path(&directory).join(path.file_name().expect("Sunshine state filename"));
+    let observed = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Err(error) if error.kind() == NotFound => return None,
+        _ => return Some(false),
+    };
+    let updated = || -> std::io::Result<()> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let original = file.metadata()?;
+        if !original.is_file() || (original.dev(), original.ino()) != (observed.dev(), observed.ino()) {
+            return Err(std::io::Error::other("Sunshine state path changed"));
+        }
+        let mut state: Map<String, Value> = serde_json::from_reader(std::io::BufReader::new(&file))?;
+        let salt = sunshine_salt().map_err(|_| std::io::Error::other("Sunshine salt unavailable"))?;
+        let mut input = Zeroizing::new(Vec::with_capacity(password.len() + salt.len()));
+        input.extend_from_slice(password.as_bytes());
+        input.extend_from_slice(salt.as_bytes());
+        let mut digest: [u8; 32] = Sha256::digest(&input).into();
+        digest.reverse();
+        let mut hex = String::with_capacity(64);
+        const HEX: &[u8] = b"0123456789ABCDEF";
+        for byte in digest.iter().copied() {
+            hex.push(char::from(HEX[usize::from(byte >> 4)]));
+            hex.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+        digest.zeroize();
+        state.insert("username".into(), Value::String("owner".into()));
+        state.insert("salt".into(), Value::String(salt));
+        state.insert("password".into(), Value::String(hex));
+        replace_sunshine_state(&path, &original, &state)
+    };
+    Some(updated().is_ok())
+}
+
+fn restart_sunshine() -> Value {
+    match Command::new("systemctl")
+        .args(["--user", "-M", "owner@", "try-restart", "sunshine@screen.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => json!({ "status": if status.success() { "try_restart_succeeded" } else { "failed" }, "attempted": true, "exit_code": status.code() }),
+        Err(_) => json!({ "status": "failed", "attempted": true, "spawn_failed": true }),
+    }
+}
+
 fn unit_exists(paths: &Paths, unit: &str) -> bool {
     [
         format!("etc/systemd/system/{unit}"),
@@ -2265,18 +2419,25 @@ fn restart_units(paths: &Paths) -> Value {
     Value::Object(statuses)
 }
 
+fn admin_password_refusal(planned: bool, signal: &str) -> Value {
+    let sunshine = paths().map_or("not_attempted", |paths| {
+        sunshine_status_before_update(&paths, "not_attempted")
+    });
+    failure_receipt("admin-password", planned, false, signal, json!({
+        "sunshine": sunshine,
+        "steps": [{ "step": "sunshine-owner", "status": sunshine }],
+    }))
+}
+
 fn admin_password(args: &[String]) -> Value {
     if args.len() != 1 {
-        return failure_receipt("admin-password", false, false, "keyman-admin-password-usage-invalid", json!({}));
+        return admin_password_refusal(false, "keyman-admin-password-usage-invalid");
     }
     let document = match read_secret_document() {
         Ok(document) => document,
-        Err(signal) => return failure_receipt("admin-password", false, false, signal, json!({})),
+        Err(signal) => return admin_password_refusal(false, signal),
     };
-    let flags = object(&document);
-    let mut result = admin_password_request(args, flags);
-    crate::alkahest::scrub_crown_receipt("admin-password", flags, &mut result);
-    result
+    admin_password_request(args, object(&document))
 }
 
 pub(crate) fn run_admin_password(flags: &Map<String, Value>) -> Value {
@@ -2286,45 +2447,42 @@ pub(crate) fn run_admin_password(flags: &Map<String, Value>) -> Value {
 fn admin_password_request(args: &[String], object: &Map<String, Value>) -> Value {
     let planned = planned_field(object).unwrap_or(false);
     if let Err(signal) = planned_field(object) {
-        return failure_receipt("admin-password", false, false, signal, json!({}));
+        return admin_password_refusal(false, signal);
     }
 
     let old = match secret_field(object, "old_password", "keyman-old-password-required") {
         Ok(value) => value,
-        Err(signal) => return failure_receipt("admin-password", planned, false, signal, json!({})),
+        Err(signal) => return admin_password_refusal(planned, signal),
     };
     let new = match secret_field(object, "new_password", "keyman-new-password-required") {
         Ok(value) => value,
-        Err(signal) => return failure_receipt("admin-password", planned, false, signal, json!({})),
+        Err(signal) => return admin_password_refusal(planned, signal),
     };
     if let Err(signal) = validate_secret(&old, "keyman-old-password-invalid") {
-        return failure_receipt("admin-password", planned, false, signal, json!({}));
+        return admin_password_refusal(planned, signal);
     }
     if let Err(signal) = validate_secret(&new, "keyman-new-password-invalid") {
-        return failure_receipt("admin-password", planned, false, signal, json!({}));
+        return admin_password_refusal(planned, signal);
     }
     if !args.is_empty() && args.len() != 1 {
-        return failure_receipt(
-            "admin-password",
-            planned,
-            false,
-            "keyman-admin-password-usage-invalid",
-            json!({}),
-        );
+        return admin_password_refusal(planned, "keyman-admin-password-usage-invalid");
     }
     let paths = match paths() {
         Ok(paths) => paths,
-        Err(signal) => return failure_receipt("admin-password", planned, false, signal, json!({})),
+        Err(signal) => return admin_password_refusal(planned, signal),
     };
     admin_password_operation(&paths, &old, &new, planned)
 }
 
-fn rewrap_service_names(updates: &[RewrapUpdate]) -> Vec<String> {
+fn rewrap_service_names(updates: &[RewrapUpdate], old: &str, new: &str) -> Vec<String> {
     updates
         .iter()
         .filter_map(|update| {
             let name = update.path.file_name()?.to_str()?.strip_suffix(".key")?;
-            (name != "service_suite").then(|| name.to_owned())
+            // Service names are the only non-protocol strings in this CLI receipt.
+            (name != "service_suite").then(|| {
+                if name.contains(old) || name.contains(new) { "[REDACTED]" } else { name }.to_owned()
+            })
         })
         .collect()
 }
@@ -2337,6 +2495,7 @@ fn admin_steps(
     suite_status: &str,
     owner_status: &str,
     samba_status: &str,
+    sunshine_status: &str,
     restart_statuses: Option<&Value>,
     restart_default: &str,
     rollback_status: Option<&str>,
@@ -2363,6 +2522,7 @@ fn admin_steps(
         }
     }
     steps.push(json!({ "step": "samba-owner", "status": samba_status }));
+    steps.push(json!({ "step": "sunshine-owner", "status": sunshine_status }));
     for unit in ["ssh.service", "sshd.service", "smbd.service"] {
         let observed = restart_statuses
             .and_then(|value| value.get(unit))
@@ -2380,8 +2540,10 @@ fn admin_steps(
 }
 
 fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) -> Value {
+    let sunshine_pending = || sunshine_status_before_update(paths, "not_attempted");
     let samba_available = find_executable("smbpasswd").is_some();
     if find_executable("chpasswd").is_none() {
+        let sunshine = sunshine_pending();
         let steps = admin_steps(
             paths,
             &[],
@@ -2394,6 +2556,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             } else {
                 "absent"
             },
+            sunshine,
             None,
             "not_attempted",
             None,
@@ -2404,7 +2567,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             planned,
             false,
             "keyman-chpasswd-unavailable",
-            json!({ "steps": steps }),
+            json!({ "sunshine": sunshine, "steps": steps }),
         );
     }
     let vault_guard = if planned {
@@ -2413,6 +2576,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         match crate::exchange::vault_lock(paths) {
             Ok(guard) => Some(guard),
             Err(_) => {
+                let sunshine = sunshine_pending();
                 let steps = admin_steps(
                     paths,
                     &[],
@@ -2421,6 +2585,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     "not_attempted",
                     "not_attempted",
                     if samba_available { "not_attempted" } else { "absent" },
+                    sunshine,
                     None,
                     "not_attempted",
                     None,
@@ -2431,7 +2596,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     planned,
                     false,
                     "keyman-vault-lock-unavailable",
-                    json!({ "steps": steps }),
+                    json!({ "sunshine": sunshine, "steps": steps }),
                 );
             }
         }
@@ -2439,6 +2604,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
     let updates = match prepare_rewrap(paths, old.as_bytes(), new.as_bytes()) {
         Ok(updates) => updates,
         Err(signal) => {
+            let sunshine = sunshine_pending();
             let steps = admin_steps(
                 paths,
                 &[],
@@ -2451,6 +2617,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 } else {
                     "absent"
                 },
+                sunshine,
                 None,
                 "not_attempted",
                 None,
@@ -2461,15 +2628,16 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 planned,
                 false,
                 signal,
-                json!({ "steps": steps }),
+                json!({ "sunshine": sunshine, "steps": steps }),
             );
         }
     };
-    let services = rewrap_service_names(&updates);
+    let services = rewrap_service_names(&updates, old, new);
     let service_count = services.len();
     if paths.rooted && samba_available {
         if let Err(signal) = rooted_samba_config(paths) {
             let service_statuses = vec!["prepared"; service_count];
+            let sunshine = sunshine_pending();
             let steps = admin_steps(
                 paths,
                 &services,
@@ -2478,6 +2646,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "prepared",
                 "not_attempted",
                 "refused_rooted_config_missing",
+                sunshine,
                 None,
                 "not_attempted",
                 None,
@@ -2492,6 +2661,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     "rewrapped_services": service_count,
                     "owner_password": "not_attempted",
                     "samba": "refused_rooted_config_missing",
+                    "sunshine": sunshine,
                     "steps": steps,
                 }),
             );
@@ -2499,6 +2669,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
     }
     if planned {
         let service_statuses = vec!["planned"; service_count];
+        let sunshine = sunshine_status_before_update(paths, "planned");
         let steps = admin_steps(
             paths,
             &services,
@@ -2507,6 +2678,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             "planned",
             "planned",
             if samba_available { "planned" } else { "absent" },
+            sunshine,
             None,
             "planned",
             None,
@@ -2521,6 +2693,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "owner_password": "planned",
                 "samba": if samba_available { "planned" } else { "absent" },
                 "runtime_restarts": if paths.rooted { "skipped_rooted_isolation" } else { "planned" },
+                "sunshine": sunshine,
                 "steps": steps,
             }),
         );
@@ -2560,6 +2733,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         } else {
             Some("incomplete")
         };
+        let sunshine = sunshine_pending();
         let steps = admin_steps(
             paths,
             &services,
@@ -2572,6 +2746,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             } else {
                 "absent"
             },
+            sunshine,
             None,
             "not_attempted",
             rollback_status,
@@ -2590,6 +2765,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "rewrapped_services": written.min(service_count),
                 "rollback_attempted": written > 0,
                 "rollback_complete": restored,
+                "sunshine": sunshine,
                 "steps": steps,
             }),
         );
@@ -2602,6 +2778,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             "rollback_attempted"
         };
         let service_statuses = vec![status; service_count];
+        let sunshine = sunshine_pending();
         let steps = admin_steps(
             paths,
             &services,
@@ -2614,6 +2791,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             } else {
                 "absent"
             },
+            sunshine,
             None,
             "not_attempted",
             Some(if restored { "complete" } else { "incomplete" }),
@@ -2634,10 +2812,16 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "rollback_attempted": true,
                 "rollback_complete": restored,
                 "samba": if samba_available { "not_attempted" } else { "absent" },
+                "sunshine": sunshine,
                 "steps": steps,
             }),
         );
     }
+    let sunshine = match update_sunshine_state(paths, new) {
+        None => "absent",
+        Some(true) => "updated",
+        Some(false) => "failed",
+    };
     drop(vault_guard);
     let samba = match run_smbpasswd(paths, new) {
         Ok(None) => "absent",
@@ -2646,7 +2830,10 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         Err("keyman-samba-rooted-config-missing") => "refused_rooted_config_missing",
         Err(_) => "failed",
     };
-    let restarts = restart_units(paths);
+    let mut restarts = restart_units(paths);
+    if !paths.rooted && sunshine == "updated" {
+        restarts["sunshine@screen.service"] = restart_sunshine();
+    }
     let service_statuses = vec!["rewrapped"; service_count];
     let steps = admin_steps(
         paths,
@@ -2656,6 +2843,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         "rewritten",
         "updated",
         samba,
+        sunshine,
         Some(&restarts),
         "not_attempted",
         None,
@@ -2665,10 +2853,13 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         "rewrapped_services": service_count,
         "owner_password_updated": true,
         "samba": samba,
+        "sunshine": sunshine,
         "runtime_restarts": restarts,
         "steps": steps,
     });
-    if samba == "failed" || samba == "refused_rooted_config_missing" {
+    if sunshine == "failed" {
+        failure_receipt("admin-password", false, true, "keyman-sunshine-password-update-failed", details)
+    } else if samba == "failed" || samba == "refused_rooted_config_missing" {
         let signal = if samba == "refused_rooted_config_missing" {
             "keyman-samba-rooted-config-missing"
         } else {
