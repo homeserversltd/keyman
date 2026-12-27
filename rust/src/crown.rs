@@ -2367,6 +2367,60 @@ fn restart_sunshine() -> Value {
     }
 }
 
+fn hermes_dashboard_paths(paths: &Paths) -> Option<(PathBuf, PathBuf)> {
+    let hermes_bin = paths.fixed("home/hermes/.local/bin/hermes");
+    let config = paths.fixed("home/hermes/.hermes/config.yaml");
+    if !hermes_bin.is_file() || !fs::symlink_metadata(&config).ok()?.is_file() {
+        return None;
+    }
+    if paths.rooted
+        && (!hermes_bin.canonicalize().ok()?.starts_with(&paths.root)
+            || !config.canonicalize().ok()?.starts_with(&paths.root))
+    {
+        return None;
+    }
+    Some((hermes_bin, config))
+}
+
+fn hermes_dashboard_status_before_update(paths: &Paths, status: &'static str) -> &'static str {
+    hermes_dashboard_paths(paths).map_or("absent", |_| status)
+}
+
+fn run_hermes_dashboard_password(paths: &Paths, password: &str) -> Option<bool> {
+    let (hermes_bin, config) = hermes_dashboard_paths(paths)?;
+    let mut command = if paths.rooted {
+        let mut command = Command::new(&hermes_bin);
+        command.env("HERMES_HOME", config.parent()?);
+        command
+    } else {
+        let mut command = Command::new("/usr/sbin/runuser");
+        command.env_remove("HERMES_HOME");
+        command.args(["-u", "hermes", "--"]).arg(&hermes_bin);
+        command
+    };
+    command.args(["dashboard", "password", "--username", "owner", "--password-stdin"]);
+    let mut input = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+    input.extend_from_slice(password.as_bytes());
+    input.push(b'\n');
+    Some(
+        secret_command(&mut command, &input, "keyman-hermes-dashboard-password-update-failed")
+            .unwrap_or(false),
+    )
+}
+
+fn restart_hermes_dashboard() -> Value {
+    match Command::new("systemctl")
+        .args(["--user", "-M", "hermes@", "try-restart", "hermes-dashboard.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => json!({ "status": if status.success() { "try_restart_succeeded" } else { "failed" }, "attempted": true, "exit_code": status.code() }),
+        Err(_) => json!({ "status": "failed", "attempted": true, "spawn_failed": true }),
+    }
+}
+
 fn unit_exists(paths: &Paths, unit: &str) -> bool {
     [
         format!("etc/systemd/system/{unit}"),
@@ -2420,12 +2474,20 @@ fn restart_units(paths: &Paths) -> Value {
 }
 
 fn admin_password_refusal(planned: bool, signal: &str) -> Value {
-    let sunshine = paths().map_or("not_attempted", |paths| {
-        sunshine_status_before_update(&paths, "not_attempted")
-    });
+    let (sunshine, hermes_dashboard) =
+        paths().map_or(("not_attempted", "not_attempted"), |paths| {
+            (
+                sunshine_status_before_update(&paths, "not_attempted"),
+                hermes_dashboard_status_before_update(&paths, "not_attempted"),
+            )
+        });
     failure_receipt("admin-password", planned, false, signal, json!({
         "sunshine": sunshine,
-        "steps": [{ "step": "sunshine-owner", "status": sunshine }],
+        "hermes_dashboard": hermes_dashboard,
+        "steps": [
+            { "step": "sunshine-owner", "status": sunshine },
+            { "step": "hermes-dashboard-owner", "status": hermes_dashboard },
+        ],
     }))
 }
 
@@ -2496,6 +2558,7 @@ fn admin_steps(
     owner_status: &str,
     samba_status: &str,
     sunshine_status: &str,
+    hermes_dashboard_status: &str,
     restart_statuses: Option<&Value>,
     restart_default: &str,
     rollback_status: Option<&str>,
@@ -2523,6 +2586,7 @@ fn admin_steps(
     }
     steps.push(json!({ "step": "samba-owner", "status": samba_status }));
     steps.push(json!({ "step": "sunshine-owner", "status": sunshine_status }));
+    steps.push(json!({ "step": "hermes-dashboard-owner", "status": hermes_dashboard_status }));
     for unit in ["ssh.service", "sshd.service", "smbd.service"] {
         let observed = restart_statuses
             .and_then(|value| value.get(unit))
@@ -2541,6 +2605,7 @@ fn admin_steps(
 
 fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) -> Value {
     let sunshine_pending = || sunshine_status_before_update(paths, "not_attempted");
+    let hermes_dashboard_pending = hermes_dashboard_status_before_update(paths, "not_attempted");
     let samba_available = find_executable("smbpasswd").is_some();
     if find_executable("chpasswd").is_none() {
         let sunshine = sunshine_pending();
@@ -2557,6 +2622,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "absent"
             },
             sunshine,
+            hermes_dashboard_pending,
             None,
             "not_attempted",
             None,
@@ -2567,7 +2633,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             planned,
             false,
             "keyman-chpasswd-unavailable",
-            json!({ "sunshine": sunshine, "steps": steps }),
+            json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "steps": steps }),
         );
     }
     let vault_guard = if planned {
@@ -2586,6 +2652,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     "not_attempted",
                     if samba_available { "not_attempted" } else { "absent" },
                     sunshine,
+                    hermes_dashboard_pending,
                     None,
                     "not_attempted",
                     None,
@@ -2596,7 +2663,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     planned,
                     false,
                     "keyman-vault-lock-unavailable",
-                    json!({ "sunshine": sunshine, "steps": steps }),
+                    json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "steps": steps }),
                 );
             }
         }
@@ -2618,6 +2685,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     "absent"
                 },
                 sunshine,
+                hermes_dashboard_pending,
                 None,
                 "not_attempted",
                 None,
@@ -2628,7 +2696,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 planned,
                 false,
                 signal,
-                json!({ "sunshine": sunshine, "steps": steps }),
+                json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "steps": steps }),
             );
         }
     };
@@ -2647,6 +2715,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "not_attempted",
                 "refused_rooted_config_missing",
                 sunshine,
+                hermes_dashboard_pending,
                 None,
                 "not_attempted",
                 None,
@@ -2662,6 +2731,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     "owner_password": "not_attempted",
                     "samba": "refused_rooted_config_missing",
                     "sunshine": sunshine,
+                    "hermes_dashboard": hermes_dashboard_pending,
                     "steps": steps,
                 }),
             );
@@ -2670,6 +2740,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
     if planned {
         let service_statuses = vec!["planned"; service_count];
         let sunshine = sunshine_status_before_update(paths, "planned");
+        let hermes_dashboard = hermes_dashboard_status_before_update(paths, "planned");
         let steps = admin_steps(
             paths,
             &services,
@@ -2679,6 +2750,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             "planned",
             if samba_available { "planned" } else { "absent" },
             sunshine,
+            hermes_dashboard,
             None,
             "planned",
             None,
@@ -2694,6 +2766,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "samba": if samba_available { "planned" } else { "absent" },
                 "runtime_restarts": if paths.rooted { "skipped_rooted_isolation" } else { "planned" },
                 "sunshine": sunshine,
+                "hermes_dashboard": hermes_dashboard,
                 "steps": steps,
             }),
         );
@@ -2747,6 +2820,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "absent"
             },
             sunshine,
+            hermes_dashboard_pending,
             None,
             "not_attempted",
             rollback_status,
@@ -2766,6 +2840,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "rollback_attempted": written > 0,
                 "rollback_complete": restored,
                 "sunshine": sunshine,
+                "hermes_dashboard": hermes_dashboard_pending,
                 "steps": steps,
             }),
         );
@@ -2792,6 +2867,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "absent"
             },
             sunshine,
+            hermes_dashboard_pending,
             None,
             "not_attempted",
             Some(if restored { "complete" } else { "incomplete" }),
@@ -2813,6 +2889,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "rollback_complete": restored,
                 "samba": if samba_available { "not_attempted" } else { "absent" },
                 "sunshine": sunshine,
+                "hermes_dashboard": hermes_dashboard_pending,
                 "steps": steps,
             }),
         );
@@ -2830,9 +2907,17 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         Err("keyman-samba-rooted-config-missing") => "refused_rooted_config_missing",
         Err(_) => "failed",
     };
+    let hermes_dashboard = match run_hermes_dashboard_password(paths, new) {
+        None => "absent",
+        Some(true) => "updated",
+        Some(false) => "failed",
+    };
     let mut restarts = restart_units(paths);
     if !paths.rooted && sunshine == "updated" {
         restarts["sunshine@screen.service"] = restart_sunshine();
+    }
+    if !paths.rooted && hermes_dashboard == "updated" {
+        restarts["hermes-dashboard.service"] = restart_hermes_dashboard();
     }
     let service_statuses = vec!["rewrapped"; service_count];
     let steps = admin_steps(
@@ -2844,6 +2929,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         "updated",
         samba,
         sunshine,
+        hermes_dashboard,
         Some(&restarts),
         "not_attempted",
         None,
@@ -2854,10 +2940,13 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         "owner_password_updated": true,
         "samba": samba,
         "sunshine": sunshine,
+        "hermes_dashboard": hermes_dashboard,
         "runtime_restarts": restarts,
         "steps": steps,
     });
-    if sunshine == "failed" {
+    if hermes_dashboard == "failed" {
+        failure_receipt("admin-password", false, true, "keyman-hermes-dashboard-password-update-failed", details)
+    } else if sunshine == "failed" {
         failure_receipt("admin-password", false, true, "keyman-sunshine-password-update-failed", details)
     } else if samba == "failed" || samba == "refused_rooted_config_missing" {
         let signal = if samba == "refused_rooted_config_missing" {
