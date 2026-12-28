@@ -28,11 +28,22 @@ pub(crate) fn is_verb(value: &str) -> bool {
 
 pub(crate) fn run(args: &[String]) -> i32 {
     let operation = args.first().map(String::as_str).unwrap_or("unknown");
+    let mut target = Value::Null;
     let receipt = match operation {
-        "key-status" => key_status(args),
-        "create-key" => create_key(args),
-        "update-key" => update_key(args),
-        "admin-password" => admin_password(args),
+        "key-status" => {
+            target = match parse_status_args(args) {
+                Ok(Some(device)) => json!({"device": device}),
+                Ok(None) => json!({}),
+                Err(_) => Value::Null,
+            };
+            key_status(args)
+        }
+        "create-key" => create_key(args, &mut target),
+        "update-key" => update_key(args, &mut target),
+        "admin-password" => {
+            target = json!({});
+            admin_password(args)
+        }
         _ => failure_receipt(
             "unknown",
             false,
@@ -43,7 +54,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
     };
     let ok = receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let secret_fields = crate::schema::SchemaRegistry::global().secret_fields_for(operation);
-    let receipt = crate::alkahest::wrap_cli_receipt(operation, receipt, Value::Null, secret_fields);
+    let receipt = crate::alkahest::wrap_cli_receipt(operation, receipt, target, secret_fields);
     println!("{receipt}");
     if ok {
         0
@@ -211,13 +222,17 @@ fn parse_create_args(args: &[String]) -> std::result::Result<(String, Strategy),
     Ok((target.to_owned(), Strategy::parse(&args[4])?))
 }
 
-fn parse_update_args(args: &[String]) -> std::result::Result<(Device, Strategy), &'static str> {
+fn parse_update_argv(args: &[String]) -> std::result::Result<(&str, Strategy), &'static str> {
     if args.len() != 5 || args[1] != "--device" || args[3] != "--strategy" {
         return Err("keyman-update-key-usage-invalid");
     }
-    let strategy = Strategy::parse(&args[4])?;
+    Ok((&args[2], Strategy::parse(&args[4])?))
+}
+
+fn parse_update_args(args: &[String]) -> std::result::Result<(Device, Strategy), &'static str> {
+    let (device, strategy) = parse_update_argv(args)?;
     let paths = paths()?;
-    let device = device_node(&paths, &args[2])?;
+    let device = device_node(&paths, device)?;
     Ok((device, strategy))
 }
 
@@ -229,7 +244,7 @@ fn parse_status_args(args: &[String]) -> std::result::Result<Option<String>, &'s
     }
 }
 
-fn device_node(paths: &Paths, supplied: &str) -> std::result::Result<Device, &'static str> {
+fn device_path(supplied: &str) -> std::result::Result<&Path, &'static str> {
     let input = Path::new(supplied);
     if !input.is_absolute() {
         return Err("keyman-device-path-invalid");
@@ -245,6 +260,11 @@ fn device_node(paths: &Paths, supplied: &str) -> std::result::Result<Device, &'s
             return Err("keyman-device-path-invalid");
         }
     }
+    Ok(input)
+}
+
+fn device_node(paths: &Paths, supplied: &str) -> std::result::Result<Device, &'static str> {
+    let input = device_path(supplied)?;
     let device_root = paths.root.join("dev");
     let device_root =
         fs::canonicalize(device_root).map_err(|_| "keyman-device-root-unavailable")?;
@@ -1508,17 +1528,19 @@ impl<'a> CreateKeyPasswords<'a> {
     }
 }
 
-fn create_key(args: &[String]) -> Value {
-    if let Err(signal) = parse_create_args(args) {
-        return failure_receipt("create-key", false, false, signal, json!({}));
-    }
+fn create_key(args: &[String], target: &mut Value) -> Value {
+    let (requested, strategy) = match parse_create_args(args) {
+        Ok(parsed) => parsed,
+        Err(signal) => return failure_receipt("create-key", false, false, signal, json!({})),
+    };
+    *target = json!({"target": requested, "strategy": strategy.name()});
     let document = match read_secret_document() {
         Ok(document) => document,
         Err(signal) => return failure_receipt("create-key", false, false, signal, json!({})),
     };
     let flags = object(&document);
     let mut result = create_key_request(args, flags);
-    crate::alkahest::scrub_crown_receipt("create-key", flags, &mut result);
+    crate::alkahest::scrub_crown_receipt("create-key", flags, &mut result, Some(target));
     result
 }
 
@@ -1877,8 +1899,16 @@ fn export_nas_password(paths: &Paths) -> std::result::Result<Zeroizing<Vec<u8>>,
     }
 }
 
-fn update_key(args: &[String]) -> Value {
-    if let Err(signal) = parse_update_args(args) {
+fn update_key(args: &[String], target: &mut Value) -> Value {
+    let (requested, strategy) = match parse_update_argv(args) {
+        Ok(parsed) => parsed,
+        Err(signal) => return failure_receipt("update-key", false, false, signal, json!({})),
+    };
+    // The requested device is provenance even if the runtime lookup fails.
+    if device_path(requested).is_ok() {
+        *target = json!({"device": requested, "strategy": strategy.name()});
+    }
+    if let Err(signal) = paths().and_then(|paths| device_node(&paths, requested)) {
         return failure_receipt("update-key", false, false, signal, json!({}));
     }
     let document = match read_secret_document() {
@@ -1887,7 +1917,7 @@ fn update_key(args: &[String]) -> Value {
     };
     let flags = object(&document);
     let mut result = update_key_request(args, flags);
-    crate::alkahest::scrub_crown_receipt("update-key", flags, &mut result);
+    crate::alkahest::scrub_crown_receipt("update-key", flags, &mut result, Some(target));
     result
 }
 

@@ -69,7 +69,9 @@ fn scrub(value: &mut Value, path: &str, secrets: &[Zeroizing<String>], paths: &m
     }
 }
 
-pub(crate) fn scrub_crown_receipt(command: &str, flags: &Map<String, Value>, receipt: &mut Value) {
+pub(crate) fn scrub_crown_receipt(
+    command: &str, flags: &Map<String, Value>, receipt: &mut Value, target: Option<&mut Value>,
+) {
     let mut secrets = Vec::new();
     for &name in SchemaRegistry::global().secret_fields_for(command) {
         if let Some(value) = flags.get(name) { collect_strings(value, &mut secrets); }
@@ -78,6 +80,7 @@ pub(crate) fn scrub_crown_receipt(command: &str, flags: &Map<String, Value>, rec
     for name in ["details", "firstMissingSignal"] {
         if let Some(value) = receipt.get_mut(name) { scrub(value, name, &secrets, &mut paths); }
     }
+    if let Some(target) = target { scrub(target, "target", &secrets, &mut paths); }
 }
 
 fn operand(document: &Value, room: &str, key: &str) -> Zeroizing<String> {
@@ -126,7 +129,10 @@ pub(crate) fn run() -> i32 {
     let device = operand(&input.0, "target", "device");
     let strategy = operand(&input.0, "target", "strategy");
     let username = operand(&input.0, "flags", "username");
-    let replace = input.0.pointer("/flags/replace").and_then(Value::as_bool).unwrap_or(false);
+    let replace_flag = input.0.pointer("/flags/replace");
+    let invalid_newkey_replace = command == "newkey"
+        && replace_flag.is_some_and(|value| !value.is_null() && !value.is_boolean());
+    let replace = replace_flag.and_then(Value::as_bool).unwrap_or(false);
     let mut redacted = Vec::new();
     let mut all_secrets = Vec::new();
     let mut fields = BTreeMap::new();
@@ -160,10 +166,10 @@ pub(crate) fn run() -> i32 {
     // Keep operation inputs in zeroizing memory before scrubbing colliding envelope values.
     scrub(&mut input.0, "", &all_secrets, &mut redacted);
     let crown = matches!(command, "key-status" | "create-key" | "update-key" | "admin-password");
-    let outcome = if invalid_upgrade_schema_fields {
+    let pre_attempt_invalid = invalid_secret || invalid_status_device
+        || invalid_upgrade_schema_fields || invalid_newkey_replace;
+    let outcome = if pre_attempt_invalid {
         Err(KeymanError::Input("invalid command field"))
-    } else if invalid_secret || invalid_status_device {
-        Err(KeymanError::Input("invalid secret field"))
     } else if crown {
         let flags = crown_flags.0.as_object().expect("object flags");
         let mut result = match command {
@@ -173,7 +179,7 @@ pub(crate) fn run() -> i32 {
             "admin-password" => crate::crown::run_admin_password(flags),
             _ => unreachable!(),
         };
-        scrub_crown_receipt(command, flags, &mut result);
+        scrub_crown_receipt(command, flags, &mut result, None);
         Ok(result)
     } else {
         (|| -> crate::Result<Value> {
@@ -212,6 +218,9 @@ pub(crate) fn run() -> i32 {
             false, Value::Bool(true), Some("keyman-schema-upgrade-rollback-incomplete".to_owned()),
             json!({"rollback_complete": false, "secret_free": true}),
         ),
+        Err(_) if pre_attempt_invalid => (
+            false, Value::Bool(false), Some("keyman-field-invalid".to_owned()), Value::Null,
+        ),
         Err(_) => (false, Value::Null, Some("keyman-command-failed".to_owned()), Value::Null),
     };
     scrub(&mut payload, "payload", &all_secrets, &mut redacted);
@@ -226,7 +235,7 @@ pub(crate) fn run() -> i32 {
     let intent = input.0.get("intent_id").cloned().unwrap_or(Value::Null);
     let envelope = std::mem::replace(&mut input.0, Value::Null);
     let out = receipt(command, intent, envelope, ok, changed, signal.as_deref(), payload, redacted,
-                      !(invalid_secret || invalid_status_device || invalid_upgrade_schema_fields));
+                      !pre_attempt_invalid);
     println!("{out}");
     if ok { 0 } else { 1 }
 }
