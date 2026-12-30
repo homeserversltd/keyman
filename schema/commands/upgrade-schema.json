@@ -14,7 +14,10 @@
     ],
     "fields": {
       "service": {
-        "type": "string",
+        "type": [
+          "string",
+          "null"
+        ],
         "required": false
       }
     }
@@ -26,9 +29,12 @@
     ],
     "fields": {
       "planned": {
-        "type": "boolean",
+        "type": [
+          "boolean",
+          "null"
+        ],
         "required": false,
-        "secret": false
+        "default": false
       }
     }
   },

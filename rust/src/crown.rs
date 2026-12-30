@@ -53,8 +53,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
         ),
     };
     let ok = receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let secret_fields = crate::schema::SchemaRegistry::global().secret_fields_for(operation);
-    let receipt = crate::alkahest::wrap_cli_receipt(operation, receipt, target, secret_fields);
+    let receipt = crate::alkahest::wrap_cli_receipt(operation, receipt, target);
     println!("{receipt}");
     if ok {
         0

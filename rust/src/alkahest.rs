@@ -2,6 +2,7 @@ use crate::{schema::SchemaRegistry, KeymanError, Paths, SecretJson};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
 const REDACTED: &str = "[REDACTED]";
@@ -240,19 +241,19 @@ pub(crate) fn run() -> i32 {
     if ok { 0 } else { 1 }
 }
 
-pub(crate) fn wrap_cli_receipt(command: &str, legacy_receipt: Value, target: Value, redacted_fields: &[&str]) -> Value {
-    let mut flags = Map::new();
-    for &name in redacted_fields { flags.insert(name.to_owned(), Value::String(REDACTED.to_owned())); }
-    let envelope = json!({"schema": "keyman.command.v1", "intent_id": null, "transition": command,
-                          "version": null, "timestamp": null, "target": target, "flags": flags});
+pub(crate) fn wrap_cli_receipt(command: &str, legacy_receipt: Value, target: Value) -> Value {
+    let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let intent = Value::String(format!("cli:{command}:{}:{epoch}", std::process::id()));
+    // Native CLI callers did not submit an Alkahest flags room.
+    let envelope = json!({"schema": "keyman.command.v1", "intent_id": &intent, "transition": command,
+                          "version": null, "timestamp": null, "target": target, "flags": {}});
     let ok = legacy_receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let changed = legacy_receipt.get("changed").cloned().unwrap_or_else(|| Value::Bool(ok && command != "export"));
     let signal = legacy_receipt.get("firstMissingSignal").and_then(Value::as_str);
-    let mut result = receipt(command, Value::Null, envelope, ok, changed, signal,
-                             legacy_receipt.clone(), redacted_fields.iter().map(|s| s.to_string()).collect(), true);
+    let mut result = receipt(command, intent, envelope, ok, changed, signal,
+                             legacy_receipt.clone(), vec![], true);
     if let (Some(out), Some(legacy)) = (result.as_object_mut(), legacy_receipt.as_object()) {
         for (key, value) in legacy { out.insert(key.clone(), value.clone()); }
-        if command == "newkey" { out.entry("deleted").or_insert(Value::Bool(false)); }
     }
     result
 }

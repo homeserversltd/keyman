@@ -2162,7 +2162,7 @@ fn run(args: &mut [String]) -> Result<()> {
         }
         let paths = Paths::from_environment()?;
         let result = native_upgrade_schema(&paths, planned, service)?;
-        emit_receipt(alkahest::wrap_cli_receipt("upgrade-schema", result, serde_json::json!({"service": service}), registry.secret_fields_for("upgrade-schema")));
+        emit_receipt(alkahest::wrap_cli_receipt("upgrade-schema", result, serde_json::json!({"service": service})));
         return Ok(());
     }
     if matches!(args[0].as_str(), "export" | "delete") && (args.len() != 2 || args[1].starts_with('-')) {
@@ -2235,7 +2235,7 @@ fn run(args: &mut [String]) -> Result<()> {
         let _ = format_credentials(drive.as_bytes(), args[3].as_bytes())?;
         let paths = Paths::from_environment()?;
         let receipt = native_update_luks(&paths, drive, &args[2], &args[3])?;
-        emit_receipt(alkahest::wrap_cli_receipt("update-luks", receipt, serde_json::json!({"drive": drive}), registry.secret_fields_for("update-luks")));
+        emit_receipt(alkahest::wrap_cli_receipt("update-luks", receipt, serde_json::json!({"drive": drive})));
         return Ok(());
     }
     if args[0] == "update-transmission" {
@@ -2247,7 +2247,7 @@ fn run(args: &mut [String]) -> Result<()> {
         let _ = format_credentials(args[2].as_bytes(), args[1].as_bytes())?;
         let paths = Paths::from_environment()?;
         let receipt = native_update_transmission(&paths, &args[1], &args[2])?;
-        emit_receipt(alkahest::wrap_cli_receipt("update-transmission", receipt, serde_json::json!({"username": args[2]}), registry.secret_fields_for("update-transmission")));
+        emit_receipt(alkahest::wrap_cli_receipt("update-transmission", receipt, serde_json::json!({"username": args[2]})));
         return Ok(());
     }
     let paths = Paths::from_environment()?;
@@ -2263,37 +2263,37 @@ fn run(args: &mut [String]) -> Result<()> {
     match args[0].as_str() {
         "newkey" if args.len() == 4 && args[1] == "--stdin" && args[3] == "--replace" => {
             let receipt = native_newkey_stdin(&paths, &args[2], true)?;
-            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[2]}), registry.secret_fields_for("newkey")));
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[2]})));
             Ok(())
         }
         "newkey" if args.len() == 4 && args[1] == "--stdin" && args[2] == "--replace" => {
             let receipt = native_newkey_stdin(&paths, &args[3], true)?;
-            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[3]}), registry.secret_fields_for("newkey")));
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[3]})));
             Ok(())
         }
         "newkey" if args.len() == 4 => {
             let receipt = native_newkey(&paths, &args[1], &args[2], &args[3])?;
-            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[1]}), registry.secret_fields_for("newkey")));
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[1]})));
             Ok(())
         }
         "newkey" if args.len() == 3 && args[1] == "--stdin" => {
             let receipt = native_newkey_stdin(&paths, &args[2], false)?;
-            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[2]}), registry.secret_fields_for("newkey")));
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[2]})));
             Ok(())
         }
         "newkey" if args.len() == 3 && args[2] == "--stdin" => {
             let receipt = native_newkey_stdin(&paths, &args[1], false)?;
-            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[1]}), registry.secret_fields_for("newkey")));
+            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[1]})));
             Ok(())
         }
         "export" if args.len() == 2 => {
             let receipt = native_export(&paths, &args[1])?;
-            emit_receipt(alkahest::wrap_cli_receipt("export", receipt, serde_json::json!({"service": args[1]}), registry.secret_fields_for("export")));
+            emit_receipt(alkahest::wrap_cli_receipt("export", receipt, serde_json::json!({"service": args[1]})));
             Ok(())
         }
         "delete" if args.len() == 2 => {
             let receipt = native_delete(&paths, &args[1])?;
-            emit_receipt(alkahest::wrap_cli_receipt("delete", receipt, serde_json::json!({"service": args[1]}), registry.secret_fields_for("delete")));
+            emit_receipt(alkahest::wrap_cli_receipt("delete", receipt, serde_json::json!({"service": args[1]})));
             Ok(())
         }
         "rotate-suite" if args.len() == 2 && args[1] == "--stdin" => {
@@ -2305,12 +2305,12 @@ fn run(args: &mut [String]) -> Result<()> {
                 Some(current.as_slice()),
                 Some(next.as_slice()),
             )?;
-            emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({}), registry.secret_fields_for("rotate-suite")));
+            emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({})));
             Ok(())
         }
         "rotate-suite" if args.len() == 1 || args.len() == 2 => {
             let receipt = native_rotate_suite(&paths, args.get(1).map(String::as_str))?;
-            emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({}), registry.secret_fields_for("rotate-suite")));
+            emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({})));
             Ok(())
         }
         "newkey" | "export" | "delete" | "rotate-suite" => {

@@ -33,7 +33,7 @@
     "struck": "Delete a service credential.",
     "done": "The native operation completes or reports its failure; no secret is included in the result.",
     "received": "keyman alkahest emits the outcome as a secret-free keyman.receipt.v1.",
-    "home": "The caller receives the secret-free result for commands/delete; native dispatch is in rust/src/main.rs or rust/src/crown.rs."
+    "home": "The caller reads the secret-free keyman.receipt.v1 for delete."
   },
   "cli_tokens_scope": "Fixed argv tokens after the executable name; operands and flags are declared separately."
 }
