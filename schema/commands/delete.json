@@ -11,18 +11,11 @@
     "required": [
       "service"
     ],
-    "optional": [],
     "fields": {
       "service": {
-        "type": "string",
-        "required": true
+        "type": "string"
       }
     }
-  },
-  "flags": {
-    "required": [],
-    "optional": [],
-    "fields": {}
   },
   "returns": {
     "receipt_schema": "keyman.receipt.v1"

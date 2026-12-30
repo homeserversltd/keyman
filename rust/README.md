@@ -10,8 +10,9 @@ argument it lists the index. `keyman alkahest` reads one `keyman.command.v1`
 JSON envelope from stdin and returns a secret-free `keyman.receipt.v1` on
 stdout. Supply secrets only in declared secret flags: their values and any
 colliding envelope values are redacted, taking precedence over preserving
-unknown fields. The ten native CLI verbs retain their existing top-level
-receipt fields and add the Alkahest receipt fields for compatibility.
+unknown fields. All eleven command seats use the canonical `keyman.receipt.v1`
+shape: `envelope`, `observed`, `could_change_to`, `attempt`, and `final_receipt`,
+with `first_missing_signal` on refusal and command-specific facts in `payload`.
 
 ## Native vault verbs
 

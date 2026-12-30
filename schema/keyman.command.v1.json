@@ -16,9 +16,10 @@
     "required": [
       "schema",
       "intent_id",
-      "transition"
+      "transition",
+      "version",
+      "timestamp"
     ],
-    "diagnostic_history": ["version", "timestamp"],
     "fields": {
       "schema": {
         "type": "string",
@@ -34,29 +35,30 @@
       },
       "version": {
         "type": "string",
-        "description": "Diagnostic history; never a refusal gate"
+        "description": "Diagnostic history; non-empty presence required, value not checked"
       },
       "timestamp": {
         "type": "string",
-        "description": "Diagnostic history; never a refusal gate"
+        "description": "Diagnostic history; non-empty presence required, value not checked"
       }
     }
   },
   "rooms": {
     "kernel": {
-      "description": "Required kernel and optional diagnostic history",
+      "description": "Five required kernel fields, including diagnostic history",
       "required": [
         "schema",
         "intent_id",
-        "transition"
+        "transition",
+        "version",
+        "timestamp"
       ]
     },
     "routine": {
       "type": [
-        "object",
         "null"
       ],
-      "description": "Missing or null means a single command, the primitive"
+      "description": "Omitted or null on primitive single commands"
     },
     "target": {
       "type": [

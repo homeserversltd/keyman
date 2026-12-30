@@ -12,16 +12,13 @@
       "device",
       "strategy"
     ],
-    "optional": [],
     "fields": {
       "device": {
         "type": "string",
-        "required": true,
         "description": "Absolute device path under /dev/"
       },
       "strategy": {
         "type": "string",
-        "required": true,
         "enum": [
           "safe_rotation",
           "replace_primary",
@@ -34,13 +31,9 @@
     "required": [
       "current_password"
     ],
-    "optional": [
-      "planned"
-    ],
     "fields": {
       "current_password": {
         "type": "string",
-        "required": true,
         "secret": true
       },
       "planned": {
@@ -48,7 +41,6 @@
           "boolean",
           "null"
         ],
-        "required": false,
         "default": false
       }
     }

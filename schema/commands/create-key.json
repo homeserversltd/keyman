@@ -12,11 +12,9 @@
       "scope",
       "strategy"
     ],
-    "optional": [],
     "fields": {
       "scope": {
         "type": "string",
-        "required": true,
         "enum": [
           "vault",
           "external",
@@ -25,7 +23,6 @@
       },
       "strategy": {
         "type": "string",
-        "required": true,
         "enum": [
           "safe_rotation",
           "replace_primary",
@@ -38,26 +35,18 @@
     "required": [
       "password"
     ],
-    "optional": [
-      "old_vault_password",
-      "old_device_passwords",
-      "planned"
-    ],
     "fields": {
       "password": {
         "type": "string",
-        "required": true,
         "secret": true
       },
       "old_vault_password": {
-        "type": "string",
-        "required": false,
+        "type": ["string", "null"],
         "secret": true,
         "description": "Conditional on vault or both target"
       },
       "old_device_passwords": {
-        "type": "object",
-        "required": false,
+        "type": ["object", "null"],
         "secret": true,
         "additionalProperties": {
           "type": "string"
@@ -69,7 +58,6 @@
           "boolean",
           "null"
         ],
-        "required": false,
         "default": false
       }
     }

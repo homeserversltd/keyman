@@ -12,15 +12,12 @@
       "service",
       "username"
     ],
-    "optional": [],
     "fields": {
       "service": {
-        "type": "string",
-        "required": true
+        "type": "string"
       },
       "username": {
-        "type": "string",
-        "required": true
+        "type": "string"
       }
     }
   },
@@ -28,13 +25,9 @@
     "required": [
       "password"
     ],
-    "optional": [
-      "replace"
-    ],
     "fields": {
       "password": {
         "type": "string",
-        "required": true,
         "secret": true
       },
       "replace": {
@@ -42,7 +35,6 @@
           "boolean",
           "null"
         ],
-        "required": false,
         "default": false
       }
     }

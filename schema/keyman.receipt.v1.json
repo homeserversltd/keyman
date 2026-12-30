@@ -23,13 +23,6 @@
     "final_receipt",
     "secret_free"
   ],
-  "optional": [
-    "schema_version",
-    "first_missing_signal",
-    "payload",
-    "intent_id",
-    "redacted_fields"
-  ],
   "fields": {
     "schema": {
       "type": "string",
@@ -110,6 +103,7 @@
       ]
     },
     "payload": {
+      "type": ["object", "null"],
       "description": "Secret-free command-specific returned payload; null when absent"
     },
     "intent_id": {

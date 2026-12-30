@@ -1,7 +1,7 @@
 use crate::{
     decrypt_blob, decrypt_service_key, extract_quoted_field, format_credentials,
     native_newkey, read_regular_file, secure_remove_if_identity,
-    write_atomic, Paths, SecretMemfd,
+    write_atomic, Paths, SecretJson, SecretMemfd,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -29,6 +29,7 @@ pub(crate) fn is_verb(value: &str) -> bool {
 pub(crate) fn run(args: &[String]) -> i32 {
     let operation = args.first().map(String::as_str).unwrap_or("unknown");
     let mut target = Value::Null;
+    let mut secrets = None;
     let receipt = match operation {
         "key-status" => {
             target = match parse_status_args(args) {
@@ -38,11 +39,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
             };
             key_status(args)
         }
-        "create-key" => create_key(args, &mut target),
-        "update-key" => update_key(args, &mut target),
+        "create-key" => create_key(args, &mut target, &mut secrets),
+        "update-key" => update_key(args, &mut target, &mut secrets),
         "admin-password" => {
             target = json!({});
-            admin_password(args)
+            admin_password(args, &mut secrets)
         }
         _ => failure_receipt(
             "unknown",
@@ -53,13 +54,20 @@ pub(crate) fn run(args: &[String]) -> i32 {
         ),
     };
     let ok = receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let receipt = crate::alkahest::wrap_cli_receipt(operation, receipt, target);
+    let receipt = scrub_crown_receipt(operation, receipt, target, secrets.as_ref());
     println!("{receipt}");
     if ok {
         0
     } else {
         1
     }
+}
+
+// Every Crown CLI verb, including admin-password, keeps its protected stdin
+// document until the common CLI projection has scrubbed the final receipt.
+fn scrub_crown_receipt(operation: &str, receipt: Value, target: Value, secrets: Option<&SecretJson>) -> Value {
+    let redactor = crate::alkahest::Redactor::from_flags(operation, secrets.map(object));
+    crate::alkahest::wrap_cli_receipt(operation, receipt, target, redactor)
 }
 
 fn receipt(
@@ -102,34 +110,7 @@ fn paths() -> std::result::Result<Paths, &'static str> {
     Ok(paths)
 }
 
-struct SecretDocument(Value);
-
-impl Drop for SecretDocument {
-    fn drop(&mut self) {
-        zeroize_json(&mut self.0);
-    }
-}
-
-fn zeroize_json(value: &mut Value) {
-    match value {
-        Value::String(text) => text.zeroize(),
-        Value::Array(items) => {
-            for item in items {
-                zeroize_json(item);
-            }
-        }
-        Value::Object(map) => {
-            let owned = std::mem::take(map);
-            for (mut key, mut value) in owned {
-                key.zeroize();
-                zeroize_json(&mut value);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn read_secret_document() -> std::result::Result<SecretDocument, &'static str> {
+fn read_secret_document() -> std::result::Result<SecretJson, &'static str> {
     let stdin = std::io::stdin();
     let mut raw = Zeroizing::new(Vec::new());
     stdin
@@ -141,14 +122,14 @@ fn read_secret_document() -> std::result::Result<SecretDocument, &'static str> {
         return Err("keyman-request-too-large");
     }
     let document =
-        SecretDocument(serde_json::from_slice(&raw).map_err(|_| "keyman-request-invalid")?);
+        SecretJson(serde_json::from_slice(&raw).map_err(|_| "keyman-request-invalid")?);
     if !document.0.is_object() {
         return Err("keyman-request-invalid");
     }
     Ok(document)
 }
 
-fn object(document: &SecretDocument) -> &Map<String, Value> {
+fn object(document: &SecretJson) -> &Map<String, Value> {
     document.0.as_object().expect("validated JSON object")
 }
 
@@ -1527,7 +1508,7 @@ impl<'a> CreateKeyPasswords<'a> {
     }
 }
 
-fn create_key(args: &[String], target: &mut Value) -> Value {
+fn create_key(args: &[String], target: &mut Value, secrets: &mut Option<SecretJson>) -> Value {
     let (requested, strategy) = match parse_create_args(args) {
         Ok(parsed) => parsed,
         Err(signal) => return failure_receipt("create-key", false, false, signal, json!({})),
@@ -1537,9 +1518,8 @@ fn create_key(args: &[String], target: &mut Value) -> Value {
         Ok(document) => document,
         Err(signal) => return failure_receipt("create-key", false, false, signal, json!({})),
     };
-    let flags = object(&document);
-    let mut result = create_key_request(args, flags);
-    crate::alkahest::scrub_crown_receipt("create-key", flags, &mut result, Some(target));
+    let result = create_key_request(args, object(&document));
+    *secrets = Some(document);
     result
 }
 
@@ -1898,7 +1878,7 @@ fn export_nas_password(paths: &Paths) -> std::result::Result<Zeroizing<Vec<u8>>,
     }
 }
 
-fn update_key(args: &[String], target: &mut Value) -> Value {
+fn update_key(args: &[String], target: &mut Value, secrets: &mut Option<SecretJson>) -> Value {
     let (requested, strategy) = match parse_update_argv(args) {
         Ok(parsed) => parsed,
         Err(signal) => return failure_receipt("update-key", false, false, signal, json!({})),
@@ -1914,9 +1894,8 @@ fn update_key(args: &[String], target: &mut Value) -> Value {
         Ok(document) => document,
         Err(signal) => return failure_receipt("update-key", false, false, signal, json!({})),
     };
-    let flags = object(&document);
-    let mut result = update_key_request(args, flags);
-    crate::alkahest::scrub_crown_receipt("update-key", flags, &mut result, Some(target));
+    let result = update_key_request(args, object(&document));
+    *secrets = Some(document);
     result
 }
 
@@ -2520,7 +2499,7 @@ fn admin_password_refusal(planned: bool, signal: &str) -> Value {
     }))
 }
 
-fn admin_password(args: &[String]) -> Value {
+fn admin_password(args: &[String], secrets: &mut Option<SecretJson>) -> Value {
     if args.len() != 1 {
         return admin_password_refusal(false, "keyman-admin-password-usage-invalid");
     }
@@ -2528,7 +2507,9 @@ fn admin_password(args: &[String]) -> Value {
         Ok(document) => document,
         Err(signal) => return admin_password_refusal(false, signal),
     };
-    admin_password_request(args, object(&document))
+    let result = admin_password_request(args, object(&document));
+    *secrets = Some(document);
+    result
 }
 
 pub(crate) fn run_admin_password(flags: &Map<String, Value>) -> Value {

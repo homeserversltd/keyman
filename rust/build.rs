@@ -49,6 +49,23 @@ fn require_members(value: &Value, names: &[&str], context: &str) {
     }
 }
 
+fn schema_files(root: &Path, directory: &Path, paths: &mut HashSet<PathBuf>) {
+    for entry in fs::read_dir(directory).expect("read schema directory") {
+        let entry = entry.expect("read schema directory entry");
+        let path = entry.path();
+        let kind = entry.file_type().expect("read schema file type");
+        if kind.is_dir() {
+            schema_files(root, &path, paths);
+        } else if path.extension().is_some_and(|ext| ext == "json") {
+            assert!(kind.is_file(), "schema must be a regular file: {}", path.display());
+            let relative = path.strip_prefix(root).expect("relative schema path");
+            if relative != Path::new("index.json") {
+                paths.insert(relative.to_owned());
+            }
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=KEYMAN_BUILD_SHA");
     println!("cargo:rerun-if-env-changed=CI_COMMIT_SHA");
@@ -57,9 +74,10 @@ fn main() {
     println!("cargo:rustc-env=KEYMAN_LIVENESS_MARKER=keyman.liveness.v1{sha}");
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root = manifest.join("../schema");
-    println!("cargo:rerun-if-changed=../schema/index.json");
+    println!("cargo:rerun-if-changed=../schema");
     let (index_text, index) = read_json(&root.join("index.json"));
     let entries = index.get("schemas").and_then(Value::as_array).expect("schema index: schemas must be an array");
+    let mut indexed_paths = HashSet::new();
     let mut ids = HashSet::new();
     let mut commands = HashSet::new();
     let mut found_command_parent = false;
@@ -74,13 +92,14 @@ fn main() {
         let path = required_string(entry, "path", id);
         assert!(ids.insert(id), "duplicate schema id: {id}");
         assert!(Path::new(path).components().all(|part| matches!(part, Component::Normal(_))), "{id}: unsafe schema path {path}");
-        println!("cargo:rerun-if-changed=../schema/{path}");
+        assert!(indexed_paths.insert(PathBuf::from(path)), "duplicate schema path: {path}");
         let (text, doc) = read_json(&root.join(path));
         assert!(doc.is_object(), "{id}: schema document must be an object");
         if id == "keyman.command.v1" {
             assert_eq!(doc.get("schema").and_then(Value::as_str), Some(id), "{id}: schema identity mismatch");
-            assert_eq!(doc["kernel"]["required"], serde_json::json!(["schema", "intent_id", "transition"]), "{id}: invalid required kernel");
-            assert_eq!(doc["kernel"]["diagnostic_history"], serde_json::json!(["version", "timestamp"]), "{id}: invalid diagnostic history");
+            let required = serde_json::json!(["schema", "intent_id", "transition", "version", "timestamp"]);
+            assert_eq!(doc["kernel"]["required"], required, "{id}: invalid required kernel");
+            assert_eq!(doc["rooms"]["kernel"]["required"], required, "{id}: invalid required kernel room");
             found_command_parent = true;
         }
         if id == "keyman.receipt.v1" {
@@ -93,14 +112,23 @@ fn main() {
             let name = required_string(&doc, "command", id);
             assert_eq!(entry.get("command").and_then(Value::as_str), Some(name), "{id}: command differs from index");
             assert!(commands.insert(name.to_owned()), "duplicate command: {name}");
-            assert!(doc.get("target").is_some_and(Value::is_object), "{id}: target must be an object");
-            let flags = doc.get("flags").filter(|v| v.is_object()).unwrap_or_else(|| panic!("{id}: flags must be an object"));
-            let fields = flags.get("fields").and_then(Value::as_object).unwrap_or_else(|| panic!("{id}: flags.fields must be an object"));
             assert_eq!(doc["returns"]["receipt_schema"].as_str(), Some("keyman.receipt.v1"), "{id}: invalid receipt schema");
-            for (field, declaration) in fields {
-                assert!(declaration.is_object(), "{id}: flag {field} must be an object");
-                if declaration.get("secret") == Some(&Value::Bool(true)) {
-                    secrets.push(field.as_str());
+            for room_name in ["target", "flags"] {
+                let Some(room) = doc.get(room_name) else { continue; };
+                let fields = room.get("fields").and_then(Value::as_object)
+                    .unwrap_or_else(|| panic!("{id}: {room_name}.fields must be an object"));
+                let required = room["required"].as_array()
+                    .unwrap_or_else(|| panic!("{id}: {room_name}.required must be an array"));
+                for name in required {
+                    assert!(name.as_str().is_some_and(|name| fields.contains_key(name)),
+                            "{id}: {room_name}.required names an undeclared field");
+                }
+                for (field, declaration) in fields {
+                    assert!(declaration.is_object(), "{id}: {room_name}.{field} must be an object");
+                    if declaration.get("secret") == Some(&Value::Bool(true)) {
+                        assert_eq!(room_name, "flags", "{id}: secret {field} belongs in flags");
+                        secrets.push(field.as_str());
+                    }
                 }
             }
             secrets.sort_unstable();
@@ -112,6 +140,9 @@ fn main() {
         let secret_literals = secrets.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ");
         writeln!(output, "EmbeddedSchema {{ id: {id:?}, kind: {kind:?}, command: {command_literal}, json: {text:?}, secret_fields: &[{secret_literals}] }},").unwrap();
     }
+    let mut present_paths = HashSet::new();
+    schema_files(&root, &root, &mut present_paths);
+    assert_eq!(present_paths, indexed_paths, "schema index must list every schema exactly once");
     assert!(found_command_parent, "schema index: missing keyman.command.v1");
     assert!(found_receipt_parent, "schema index: missing keyman.receipt.v1");
     output.push_str("];\n");

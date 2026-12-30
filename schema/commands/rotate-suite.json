@@ -7,26 +7,15 @@
     "rotate-suite"
   ],
   "mutation_allowed": true,
-  "target": {
-    "required": [],
-    "optional": [],
-    "fields": {}
-  },
   "flags": {
     "required": [],
-    "optional": [
-      "current_password",
-      "new_password"
-    ],
     "fields": {
       "current_password": {
-        "type": "string",
-        "required": false,
+        "type": ["string", "null"],
         "secret": true
       },
       "new_password": {
-        "type": "string",
-        "required": false,
+        "type": ["string", "null"],
         "secret": true
       }
     }

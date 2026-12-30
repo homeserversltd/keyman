@@ -9,24 +9,15 @@
   "mutation_allowed": false,
   "target": {
     "required": [],
-    "optional": [
-      "device"
-    ],
     "fields": {
       "device": {
         "type": [
           "string",
           "null"
         ],
-        "required": false,
         "description": "Absolute device path under /dev/"
       }
     }
-  },
-  "flags": {
-    "required": [],
-    "optional": [],
-    "fields": {}
   },
   "returns": {
     "receipt_schema": "keyman.receipt.v1"

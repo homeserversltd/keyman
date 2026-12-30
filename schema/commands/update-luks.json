@@ -11,11 +11,9 @@
     "required": [
       "drive"
     ],
-    "optional": [],
     "fields": {
       "drive": {
         "type": "string",
-        "required": true,
         "enum": [
           "nas",
           "nas_backup"
@@ -28,16 +26,13 @@
       "old_password",
       "new_password"
     ],
-    "optional": [],
     "fields": {
       "old_password": {
         "type": "string",
-        "required": true,
         "secret": true
       },
       "new_password": {
         "type": "string",
-        "required": true,
         "secret": true
       }
     }

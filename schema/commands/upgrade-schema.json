@@ -9,31 +9,23 @@
   "mutation_allowed": true,
   "target": {
     "required": [],
-    "optional": [
-      "service"
-    ],
     "fields": {
       "service": {
         "type": [
           "string",
           "null"
-        ],
-        "required": false
+        ]
       }
     }
   },
   "flags": {
     "required": [],
-    "optional": [
-      "planned"
-    ],
     "fields": {
       "planned": {
         "type": [
           "boolean",
           "null"
         ],
-        "required": false,
         "default": false
       }
     }
