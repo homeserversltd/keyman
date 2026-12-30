@@ -9,12 +9,27 @@ const REDACTED: &str = "[REDACTED]";
 const LIMIT: u64 = 64 * 1024;
 
 fn receipt(command: &str, intent: Value, envelope: Value, ok: bool, changed: Value,
-           signal: Option<&str>, payload: Value, redacted: Vec<String>, attempted: bool) -> Value {
+           signal: Option<&str>, mut payload: Value, redacted: Vec<String>, attempted: bool) -> Value {
+    let observations = payload.as_object_mut().and_then(|fields| {
+        for name in ["ok", "operation", "changed", "secret_free"] {
+            fields.remove(name);
+        }
+        // The CLI adapter retains Crown's details object; Alkahest uses it as the payload.
+        fields.remove("observations").or_else(|| {
+            fields.get_mut("details").and_then(Value::as_object_mut)
+                .and_then(|details| details.remove("observations"))
+        })
+    });
+    let observed = match (observations, ok) {
+        (Some(rows), true) => json!({"observations": rows}),
+        (Some(rows), false) => json!({"observations": rows, "blocker": signal}),
+        (None, true) => json!({"witness": "native-command", "result": "completed"}),
+        (None, false) => json!({"witness": "native-command", "blocker": signal}),
+    };
     json!({
         "schema": "keyman.receipt.v1", "schema_version": "1.0.0", "ok": ok,
         "command": command, "intent_id": intent, "envelope": envelope,
-        "observed": if ok { json!({"witness": "native-command", "result": "completed"}) }
-                    else { json!({"witness": "native-command", "blocker": signal}) },
+        "observed": observed,
         "could_change_to": null,
         "attempt": {"attempted": attempted, "operation": command, "ok": ok},
         "final_receipt": {"ok": ok, "changed": changed,
@@ -238,7 +253,7 @@ pub(crate) fn run() -> i32 {
         ),
         Err(KeymanError::Io("schema upgrade failed and rollback was incomplete")) => (
             false, Value::Bool(true), Some("keyman-schema-upgrade-rollback-incomplete".to_owned()),
-            json!({"rollback_complete": false, "secret_free": true}),
+            json!({"rollback_complete": false}),
         ),
         Err(_) if pre_attempt_invalid => (
             false, Value::Bool(false), Some("keyman-field-invalid".to_owned()), Value::Null,
@@ -262,7 +277,7 @@ pub(crate) fn run() -> i32 {
     if ok { 0 } else { 1 }
 }
 
-pub(crate) fn wrap_cli_receipt(command: &str, legacy_receipt: Value, target: Value) -> Value {
+pub(crate) fn wrap_cli_receipt(command: &str, mut legacy_receipt: Value, target: Value) -> Value {
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let intent = Value::String(format!("cli:{command}:{}:{epoch}", std::process::id()));
     // Native CLI callers did not submit an Alkahest flags room.
@@ -270,11 +285,7 @@ pub(crate) fn wrap_cli_receipt(command: &str, legacy_receipt: Value, target: Val
                           "version": null, "timestamp": null, "target": target, "flags": {}});
     let ok = legacy_receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let changed = legacy_receipt.get("changed").cloned().unwrap_or_else(|| Value::Bool(ok && command != "export"));
-    let signal = legacy_receipt.get("firstMissingSignal").and_then(Value::as_str);
-    let mut result = receipt(command, intent, envelope, ok, changed, signal,
-                             legacy_receipt.clone(), vec![], true);
-    if let (Some(out), Some(legacy)) = (result.as_object_mut(), legacy_receipt.as_object()) {
-        for (key, value) in legacy { out.insert(key.clone(), value.clone()); }
-    }
-    result
+    let signal = legacy_receipt.as_object_mut().and_then(|legacy| legacy.remove("firstMissingSignal"));
+    receipt(command, intent, envelope, ok, changed, signal.as_ref().and_then(Value::as_str),
+            legacy_receipt, vec![], true)
 }
