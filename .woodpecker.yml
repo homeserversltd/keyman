@@ -3,6 +3,69 @@ when:
     branch: main
 
 steps:
+  - name: registry-pen-keyman
+    image: python:3.12-alpine
+    backend_options:
+      docker:
+        user: "0"
+    when:
+      - event: push
+        branch: main
+    environment:
+      CI_CONTROL_URL:
+        from_secret: CI_CONTROL_URL
+    commands:
+      - |
+        set -eu
+        : "$${CI_CONTROL_URL:?CI_CONTROL_URL is required}"
+        python3 - <<'PY'
+        import json
+        import os
+        import time
+        import urllib.error
+        import urllib.request
+
+        RETRY_STATUSES = {502, 503, 504}
+        BACKOFF_SECONDS = (2, 5, 10, 20, 30)
+        MAX_ATTEMPTS = len(BACKOFF_SECONDS)
+
+        def main():
+            endpoint = os.environ["CI_CONTROL_URL"].rstrip("/") + "/v1/registry-pen/stamp"
+            payload = {
+                "child_repo": "keyman",
+                "new_head": os.environ.get("CI_COMMIT_SHA", ""),
+                "cause": os.environ.get("CI_PIPELINE_URL", ""),
+            }
+            request_body = json.dumps(payload).encode("utf-8")
+            status = 0
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                request = urllib.request.Request(
+                    endpoint,
+                    data=request_body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=1800) as response:
+                        status = response.status
+                except urllib.error.HTTPError as exc:
+                    status = exc.code
+                    exc.close()
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    status = 0
+                if 200 <= status < 300:
+                    print(f"registry-pen-keyman: http_status={status}")
+                    return
+                if status not in RETRY_STATUSES and status != 0:
+                    break
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(BACKOFF_SECONDS[attempt - 1])
+            print(f"registry-pen-keyman: http_status={status}", flush=True)
+            raise SystemExit(1)
+
+        main()
+        PY
+
   - name: build-keyman
     image: git.home.arpa/homeserversltd/rust-house:house
     environment:
