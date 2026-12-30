@@ -872,7 +872,7 @@ fn validate_newkey_stdin_field(value: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn parse_newkey_stdin(input: &[u8]) -> Result<&[u8]> {
+fn parse_newkey_stdin(input: &[u8]) -> Result<(&[u8], &[u8])> {
     let input = input
         .strip_prefix(b"username=\"")
         .ok_or(KeymanError::Input("invalid credential input"))?;
@@ -880,7 +880,8 @@ fn parse_newkey_stdin(input: &[u8]) -> Result<&[u8]> {
         .iter()
         .position(|byte| *byte == b'"')
         .ok_or(KeymanError::Input("invalid credential input"))?;
-    validate_newkey_stdin_field(&input[..username_end])?;
+    let username = &input[..username_end];
+    validate_newkey_stdin_field(username)?;
     let input = input[username_end + 1..]
         .strip_prefix(b"\npassword=\"")
         .ok_or(KeymanError::Input("invalid credential input"))?;
@@ -892,7 +893,7 @@ fn parse_newkey_stdin(input: &[u8]) -> Result<&[u8]> {
     if &input[password_end + 1..] != b"\n" {
         return Err(KeymanError::Input("invalid credential input"));
     }
-    Ok(&input[..password_end])
+    Ok((username, &input[..password_end]))
 }
 
 fn native_newkey_stdin(paths: &Paths, service: &str, replace: bool) -> Result<Value> {
@@ -906,11 +907,16 @@ fn native_newkey_stdin(paths: &Paths, service: &str, replace: bool) -> Result<Va
     if input.len() > MAX_NEWKEY_STDIN {
         return Err(KeymanError::Input("invalid credential input"));
     }
-    let password = parse_newkey_stdin(&input)?;
+    let (username, password) = parse_newkey_stdin(&input)?;
     let result = native_newkey_content(paths, service, &input, replace)?;
+    // Preserve raw credential bytes in storage; register any alternate JSON rendering.
+    let rendered_password = match String::from_utf8_lossy(password) {
+        std::borrow::Cow::Owned(text) => Zeroizing::new(text),
+        std::borrow::Cow::Borrowed(_) => Zeroizing::new(String::new()),
+    };
     Ok(alkahest::wrap_cli_receipt(
-        "newkey", result, serde_json::json!({"service": service}),
-        alkahest::Redactor::from_secrets(&[password]),
+        "newkey", result, serde_json::json!({"service": service, "username": String::from_utf8_lossy(username)}),
+        alkahest::Redactor::from_secrets(&[password, rendered_password.as_bytes()]),
     ))
 }
 
@@ -2062,6 +2068,38 @@ fn usage_refusal(operation: &str, token: &str, options: Vec<&str>, next: String)
     Err(KeymanError::CrownExit(2))
 }
 
+fn run_newkey_cli(args: &[String]) -> Result<()> {
+    if let [service, username, password] = args {
+        if args.iter().all(|arg| !arg.starts_with('-')) {
+            let paths = Paths::from_environment()?;
+            let receipt = native_newkey(&paths, service, username, password)?;
+            emit_receipt(alkahest::wrap_cli_receipt(
+                "newkey", receipt, serde_json::json!({"service": service, "username": username}),
+                alkahest::Redactor::from_secrets(&[password.as_bytes()]),
+            ));
+            return Ok(());
+        }
+    }
+
+    let (mut service, mut stdin, mut replace) = (None, false, false);
+    let refuse = || usage_refusal(
+        "newkey", "<redacted-secret-arg>", vec!["<service>", "--stdin", "--replace"],
+        "keyman newkey --help".into(),
+    );
+    for arg in args {
+        match arg.as_str() {
+            "--stdin" if !stdin => stdin = true,
+            "--replace" if !replace => replace = true,
+            name if !name.starts_with('-') && service.is_none() => service = Some(name),
+            _ => return refuse(),
+        }
+    }
+    let Some(service) = service.filter(|_| stdin) else { return refuse(); };
+    let paths = Paths::from_environment()?;
+    emit_receipt(native_newkey_stdin(&paths, service, replace)?);
+    Ok(())
+}
+
 fn run_internal_cleanup(args: &[String]) -> Result<()> {
     if args.len() != 2 {
         return Err(KeymanError::Usage("invalid cleanup arguments"));
@@ -2129,7 +2167,8 @@ fn run(args: &mut [String]) -> Result<()> {
         }
         return usage_refusal("help", &args[1], root_options(), "keyman --help".into());
     }
-    if args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+    if (args.len() == 2 || !matches!(args[0].as_str(), "newkey" | "rotate-suite"))
+        && args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
         if print_help(&args[0]) {
             return Ok(());
         }
@@ -2186,24 +2225,30 @@ fn run(args: &mut [String]) -> Result<()> {
             args.len() == 5 && args[1] == expected[0] && args[3] == expected[1]
         };
         if !valid {
-            let token = args.iter().skip(1).find(|s| s.starts_with('-') && !expected.contains(&s.as_str()))
-                .or_else(|| args.last().filter(|_| args.len() > 1)).map(String::as_str).unwrap_or("<missing arguments>");
+            let token = args[1..].iter().find(|s| s.starts_with('-') && !expected.contains(&s.as_str()))
+                .or_else(|| args[1..].last()).map_or("<missing arguments>", |token| {
+                    if args[0] != "key-status" && !token.starts_with('-') {
+                        "<redacted-secret-arg>"
+                    } else {
+                        token.as_str()
+                    }
+                });
             return usage_refusal(&args[0], token, expected.to_vec(), format!("keyman {} --help", args[0]));
         }
     }
-    if args[0] == "admin-password" && args.len() != 1 {
-        return usage_refusal("admin-password", "<redacted-secret-arg>", vec![], "keyman admin-password --help".into());
+    let refusal_options = match args[0].as_str() {
+        "admin-password" if args.len() != 1 => Some(vec!["< payload.json"]),
+        "rotate-suite" if args.len() > 2
+            || (args.len() == 2 && args[1].starts_with('-') && args[1] != "--stdin") => Some(vec!["--stdin"]),
+        "update-luks" if args.len() != 4 => Some(vec!["<drive>", "<old_password>", "<new_password>"]),
+        "update-transmission" if args.len() != 3 => Some(vec!["<new_password>", "<username>"]),
+        _ => None,
+    };
+    if let Some(options) = refusal_options {
+        return usage_refusal(&args[0], "<redacted-secret-arg>", options, format!("keyman {} --help", args[0]));
     }
-    if matches!(args[0].as_str(), "newkey" | "rotate-suite" | "update-luks" | "update-transmission") {
-        let valid = match args[0].as_str() {
-            "newkey" => args.len() == 4 || (args.len() == 3 && (args[1] == "--stdin" || args[2] == "--stdin")),
-            "rotate-suite" => args.len() <= 2,
-            "update-luks" => args.len() == 4,
-            _ => args.len() == 3,
-        };
-        if !valid {
-            return usage_refusal(&args[0], "<redacted-secret-arg>", vec![], format!("keyman {} --help", args[0]));
-        }
+    if args[0] == "newkey" {
+        return run_newkey_cli(&args[1..]);
     }
     if args[0] == "version" && args.len() == 1 {
         std::hint::black_box(LIVENESS_MARKER);
@@ -2266,31 +2311,6 @@ fn run(args: &mut [String]) -> Result<()> {
         return run_crypto(&paths, args);
     }
     match args[0].as_str() {
-        "newkey" if args.len() == 4 && args[1] == "--stdin" && args[3] == "--replace" => {
-            let receipt = native_newkey_stdin(&paths, &args[2], true)?;
-            emit_receipt(receipt);
-            Ok(())
-        }
-        "newkey" if args.len() == 4 && args[1] == "--stdin" && args[2] == "--replace" => {
-            let receipt = native_newkey_stdin(&paths, &args[3], true)?;
-            emit_receipt(receipt);
-            Ok(())
-        }
-        "newkey" if args.len() == 4 => {
-            let receipt = native_newkey(&paths, &args[1], &args[2], &args[3])?;
-            emit_receipt(alkahest::wrap_cli_receipt("newkey", receipt, serde_json::json!({"service": args[1]}), alkahest::Redactor::from_secrets(&[args[3].as_bytes()])));
-            Ok(())
-        }
-        "newkey" if args.len() == 3 && args[1] == "--stdin" => {
-            let receipt = native_newkey_stdin(&paths, &args[2], false)?;
-            emit_receipt(receipt);
-            Ok(())
-        }
-        "newkey" if args.len() == 3 && args[2] == "--stdin" => {
-            let receipt = native_newkey_stdin(&paths, &args[1], false)?;
-            emit_receipt(receipt);
-            Ok(())
-        }
         "export" if args.len() == 2 => {
             let receipt = native_export(&paths, &args[1])?;
             emit_receipt(alkahest::wrap_cli_receipt("export", receipt, serde_json::json!({"service": args[1]}), alkahest::Redactor::default()));
@@ -2318,7 +2338,7 @@ fn run(args: &mut [String]) -> Result<()> {
             emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({}), alkahest::Redactor::from_secrets(&[args.get(1).map_or(&[][..], |password| password.as_bytes())])));
             Ok(())
         }
-        "newkey" | "export" | "delete" | "rotate-suite" => {
+        "export" | "delete" | "rotate-suite" => {
             Err(KeymanError::Usage("invalid arguments"))
         }
         _ => Err(KeymanError::Usage("invalid arguments")),

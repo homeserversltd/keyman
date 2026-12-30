@@ -2546,15 +2546,12 @@ fn admin_password_request(args: &[String], object: &Map<String, Value>) -> Value
     admin_password_operation(&paths, &old, &new, planned)
 }
 
-fn rewrap_service_names(updates: &[RewrapUpdate], old: &str, new: &str) -> Vec<String> {
+fn rewrap_service_names(updates: &[RewrapUpdate]) -> Vec<String> {
     updates
         .iter()
         .filter_map(|update| {
             let name = update.path.file_name()?.to_str()?.strip_suffix(".key")?;
-            // Service names are the only non-protocol strings in this CLI receipt.
-            (name != "service_suite").then(|| {
-                if name.contains(old) || name.contains(new) { "[REDACTED]" } else { name }.to_owned()
-            })
+            (name != "service_suite").then(|| name.to_owned())
         })
         .collect()
 }
@@ -2710,7 +2707,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             );
         }
     };
-    let services = rewrap_service_names(&updates, old, new);
+    let services = rewrap_service_names(&updates);
     let service_count = services.len();
     if paths.rooted && samba_available {
         if let Err(signal) = rooted_samba_config(paths) {
