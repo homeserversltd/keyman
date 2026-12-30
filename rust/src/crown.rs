@@ -1532,7 +1532,7 @@ fn create_key(args: &[String], target: &mut Value) -> Value {
         Ok(parsed) => parsed,
         Err(signal) => return failure_receipt("create-key", false, false, signal, json!({})),
     };
-    *target = json!({"target": requested, "strategy": strategy.name()});
+    *target = json!({"scope": requested, "strategy": strategy.name()});
     let document = match read_secret_document() {
         Ok(document) => document,
         Err(signal) => return failure_receipt("create-key", false, false, signal, json!({})),

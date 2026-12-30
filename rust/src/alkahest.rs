@@ -88,6 +88,17 @@ fn operand(document: &Value, room: &str, key: &str) -> Zeroizing<String> {
     Zeroizing::new(document.get(room).and_then(|v| v.get(key)).and_then(Value::as_str).unwrap_or("").to_owned())
 }
 
+fn read_zoned_target(document: &Value, key: &str, legacy: &str) -> Option<Zeroizing<String>> {
+    // Resolve old addresses at ingress without rewriting the receipt envelope.
+    // A present null or mistyped canonical field must not fall through to the alias.
+    document.get("target").and_then(Value::as_object)
+        .and_then(|target| target.get(key))
+        .or_else(|| document.pointer(legacy))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| Zeroizing::new(value.to_owned()))
+}
+
 fn required_secret<'a>(secrets: &'a BTreeMap<String, Zeroizing<String>>, key: &str) -> crate::Result<&'a str> {
     secrets.get(key).map(|v| v.as_str()).ok_or(KeymanError::Input("required secret missing"))
 }
@@ -115,7 +126,12 @@ pub(crate) fn run() -> i32 {
     let service = operand(&input.0, "target", "service");
     let drive = operand(&input.0, "target", "drive");
     let target_username = operand(&input.0, "target", "username");
-    let target = operand(&input.0, "target", "target");
+    let zoned_target = match command {
+        "create-key" => read_zoned_target(&input.0, "scope", "/target/target"),
+        "newkey" => read_zoned_target(&input.0, "username", "/flags/username"),
+        _ => None,
+    };
+    let missing_zoned_target = matches!(command, "create-key" | "newkey") && zoned_target.is_none();
     let device_present = input.0.pointer("/target/device").and_then(Value::as_str).is_some();
     let invalid_status_device = command == "key-status" && input.0.pointer("/target/device")
         .is_some_and(|value| !value.is_null() && !value.is_string());
@@ -129,7 +145,6 @@ pub(crate) fn run() -> i32 {
     let upgrade_schema_planned = input.0.pointer("/flags/planned").and_then(Value::as_bool).unwrap_or(false);
     let device = operand(&input.0, "target", "device");
     let strategy = operand(&input.0, "target", "strategy");
-    let username = operand(&input.0, "flags", "username");
     let replace_flag = input.0.pointer("/flags/replace");
     let invalid_newkey_replace = command == "newkey"
         && replace_flag.is_some_and(|value| !value.is_null() && !value.is_boolean());
@@ -168,14 +183,17 @@ pub(crate) fn run() -> i32 {
     scrub(&mut input.0, "", &all_secrets, &mut redacted);
     let crown = matches!(command, "key-status" | "create-key" | "update-key" | "admin-password");
     let pre_attempt_invalid = invalid_secret || invalid_status_device
-        || invalid_upgrade_schema_fields || invalid_newkey_replace;
+        || invalid_upgrade_schema_fields || invalid_newkey_replace || missing_zoned_target;
     let outcome = if pre_attempt_invalid {
         Err(KeymanError::Input("invalid command field"))
     } else if crown {
         let flags = crown_flags.0.as_object().expect("object flags");
         let mut result = match command {
             "key-status" => crate::crown::run_key_status(if device_present { Some(&device) } else { None }),
-            "create-key" => crate::crown::run_create_key(&target, &strategy, flags),
+            "create-key" => {
+                let scope = zoned_target.as_ref().expect("validated create-key scope");
+                crate::crown::run_create_key(scope, &strategy, flags)
+            }
             "update-key" => crate::crown::run_update_key(&device, &strategy, flags),
             "admin-password" => crate::crown::run_admin_password(flags),
             _ => unreachable!(),
@@ -186,7 +204,10 @@ pub(crate) fn run() -> i32 {
         (|| -> crate::Result<Value> {
             let paths = Paths::from_environment()?;
             match command {
-                "newkey" => crate::native_newkey_bytes(&paths, &service, username.as_bytes(), required_secret(&fields, "password")?.as_bytes(), replace),
+                "newkey" => {
+                    let username = zoned_target.as_ref().expect("validated newkey username");
+                    crate::native_newkey_bytes(&paths, &service, username.as_bytes(), required_secret(&fields, "password")?.as_bytes(), replace)
+                }
                 "export" => crate::native_export(&paths, &service),
                 "delete" => crate::native_delete(&paths, &service),
                 "rotate-suite" if fields.is_empty() => crate::native_rotate_suite(&paths, None),

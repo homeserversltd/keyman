@@ -9,12 +9,12 @@
   "mutation_allowed": true,
   "target": {
     "required": [
-      "target",
+      "scope",
       "strategy"
     ],
     "optional": [],
     "fields": {
-      "target": {
+      "scope": {
         "type": "string",
         "required": true,
         "enum": [

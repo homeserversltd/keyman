@@ -9,11 +9,16 @@
   "mutation_allowed": true,
   "target": {
     "required": [
-      "service"
+      "service",
+      "username"
     ],
     "optional": [],
     "fields": {
       "service": {
+        "type": "string",
+        "required": true
+      },
+      "username": {
         "type": "string",
         "required": true
       }
@@ -21,17 +26,12 @@
   },
   "flags": {
     "required": [
-      "username",
       "password"
     ],
     "optional": [
       "replace"
     ],
     "fields": {
-      "username": {
-        "type": "string",
-        "required": true
-      },
       "password": {
         "type": "string",
         "required": true,
