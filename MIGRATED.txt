@@ -8,7 +8,7 @@ not execute these scripts or the C helper.
 
 | Retained field file | New technology door |
 |---|---|
-| `keystartup.sh` | Chrysalis private birth provisioning using Rust runtime custody primitives. |
+| `keystartup.sh` | No replacement command in Keyman; retained unchanged for deployed ABI v1 units. |
 | `newkey.sh` | Rust `keyman newkey SERVICE USER PASSWORD` compatibility form; MGLA uses the bounded `keyman newkey --stdin SERVICE` form. |
 | `exportkey.sh` | Rust `keyman export SERVICE` with Keyman-owned ephemeral exchange and 15-second cleanup. |
 | `deletekey.sh` | Rust `keyman delete SERVICE`. |
