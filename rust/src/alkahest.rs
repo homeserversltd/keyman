@@ -296,7 +296,7 @@ fn dispatch(input: &Value, command: &str, flags: Option<&Map<String, Value>>) ->
         return (
             result.get("ok").and_then(Value::as_bool).unwrap_or(false),
             result.remove("changed").unwrap_or(Value::Null),
-            result.remove("firstMissingSignal").unwrap_or(Value::Null),
+            result.remove("first_missing_signal").unwrap_or(Value::Null),
             result.remove("details").unwrap_or(Value::Null),
         );
     }
@@ -352,6 +352,6 @@ pub(crate) fn wrap_cli_receipt(command: &str, mut legacy_receipt: Value, mut tar
     }
     let ok = legacy_receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let changed = legacy_receipt.get("changed").cloned().unwrap_or_else(|| Value::Bool(ok && command != "export"));
-    let signal = legacy_receipt.as_object_mut().and_then(|legacy| legacy.remove("firstMissingSignal")).unwrap_or(Value::Null);
+    let signal = legacy_receipt.as_object_mut().and_then(|legacy| legacy.remove("first_missing_signal")).unwrap_or(Value::Null);
     receipt(command, envelope, ok, changed, signal, legacy_receipt, redactor, true)
 }

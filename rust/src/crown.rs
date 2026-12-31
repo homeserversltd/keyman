@@ -84,7 +84,7 @@ fn receipt(
         "planned": planned,
         "changed": changed,
         "details": details,
-        "firstMissingSignal": signal,
+        "first_missing_signal": signal,
     })
 }
 
