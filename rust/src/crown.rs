@@ -556,6 +556,59 @@ fn key_presence(paths: &Paths, service: &str) -> std::result::Result<bool, &'sta
     }
 }
 
+fn key_generation_digest(paths: &Paths, service: &str) -> Result<Option<String>, &'static str> {
+    const SIGNAL: &str = "keyman-key-generation-observation-failed";
+
+    let open_key = || -> std::io::Result<fs::File> {
+        // Pin each directory before resolving the next component. A path inspection
+        // followed by opening the full path would leave the parents swappable.
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        let mut directory = options.open(&paths.root)?;
+        for component in ["vault", ".keys"] {
+            directory = options.open(fd_path(&directory).join(component))?;
+        }
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(fd_path(&directory).join(format!("{service}.key")))
+    };
+    let mut file = match open_key() {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(SIGNAL),
+    };
+    let metadata = file.metadata().map_err(|_| SIGNAL)?;
+    if !metadata.is_file() || metadata.len() > MAX_KEY_FILE {
+        return Err(SIGNAL);
+    }
+
+    let mut ciphertext = Vec::new();
+    (&mut file)
+        .take(MAX_KEY_FILE + 1)
+        .read_to_end(&mut ciphertext)
+        .map_err(|_| SIGNAL)?;
+    let after = file.metadata().map_err(|_| SIGNAL)?;
+    if ciphertext.len() as u64 != metadata.len()
+        || after.len() != metadata.len()
+        || (after.mtime(), after.mtime_nsec()) != (metadata.mtime(), metadata.mtime_nsec())
+        || (after.ctime(), after.ctime_nsec()) != (metadata.ctime(), metadata.ctime_nsec())
+    {
+        return Err(SIGNAL);
+    }
+
+    let mut hash = Sha256::new();
+    hash.update(b"keyman:nas-key-generation:v1\0");
+    hash.update(metadata.ino().to_be_bytes());
+    hash.update(metadata.len().to_be_bytes());
+    hash.update(metadata.mtime().to_be_bytes());
+    hash.update(metadata.mtime_nsec().to_be_bytes());
+    hash.update(&ciphertext);
+    Ok(Some(format!("{:x}", hash.finalize())))
+}
+
 fn cryptsetup_backing(paths: &Paths, mapper: &Device) -> std::result::Result<Device, &'static str> {
     let mut command = Command::new("cryptsetup");
     command.arg("status").arg(&mapper.command_path);
@@ -680,6 +733,12 @@ fn key_status(args: &[String]) -> Value {
         Ok(value) => value,
         Err(signal) => return failure_receipt("key-status", false, false, signal, json!({})),
     };
+    let (nas_gen, nas_backup_gen) = match key_generation_digest(&paths, "nas")
+        .and_then(|nas| key_generation_digest(&paths, "nas_backup").map(|backup| (nas, backup)))
+    {
+        Ok(generations) => generations,
+        Err(signal) => return failure_receipt("key-status", false, false, signal, json!({})),
+    };
     let mut rows = Vec::new();
     let mut observations = Vec::new();
     let mut first_signal = None;
@@ -781,6 +840,12 @@ fn key_status(args: &[String]) -> Value {
         "observations": observations,
         "nas_key_present": nas_present,
         "service_suite_key_present": suite_present,
+        "nas_key_generations": {
+            "nas": nas_gen,
+            "nas_backup": nas_backup_gen,
+            "primary": nas_gen,
+            "backup": nas_backup_gen.as_ref().or(nas_gen.as_ref()),
+        },
     });
     match first_signal {
         Some(signal) => failure_receipt("key-status", false, false, signal, details),
