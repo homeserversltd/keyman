@@ -17,11 +17,16 @@ with `first_missing_signal` on refusal and command-specific facts in `payload`.
 ## Native vault verbs
 
 ```text
+keyman init-suite --stdin
 keyman newkey --stdin SERVICE
 keyman newkey --stdin SERVICE --replace
 keyman export SERVICE
 keyman rotate-suite --stdin
 ```
+
+Keyman reads and writes only V2 credential blobs, using Argon2id and AES-256-GCM.
+`init-suite --stdin` creates the service-suite key using the same input format
+as `newkey --stdin`, with `service_suite` as the username.
 
 `newkey --stdin` accepts exactly `username="<user>"` LF
 `password="<password>"` LF, including the final LF and with no trailing bytes.
@@ -32,11 +37,8 @@ the accepted bytes are encrypted and exported unchanged. The bounded input
 buffer is zeroized.
 
 By default, the key is created exclusively with mode `0600`; an existing file
-or symlink is refused. The explicit `--replace` form uses the existing argv
-form's safe atomic overwrite semantics and still refuses symlinks. The
-stdin form writes directly to the vault without an exchange. The existing
-argv-based `newkey SERVICE USER PASSWORD` form remains for
-compatibility.
+or symlink is refused. The explicit `--replace` form writes atomically and still
+refuses symlinks. `newkey` writes directly to the vault without an exchange.
 
 `export SERVICE` creates or reuses Keyman's exchange tmpfs and preserves an
 existing regular service file. Each export resets the shared 15-second cleanup
@@ -45,8 +47,10 @@ root; no mount is attempted.
 
 `rotate-suite --stdin` reads one bounded JSON object with `current_password`
 and `new_password`. It validates and zeroizes the document, checks the current
-suite password before mutation, and emits a secret-free native receipt. The
-existing argv rotation forms remain unchanged.
+suite password before mutation, and emits a secret-free native receipt.
+
+`update-luks` and `update-transmission` accept requests only through a
+`keyman.command.v1` envelope on `keyman alkahest` stdin.
 
 ## Device and account commands
 

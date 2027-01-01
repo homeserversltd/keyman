@@ -302,15 +302,11 @@ fn dispatch(input: &Value, command: &str, flags: Option<&Map<String, Value>>) ->
                 flag("new_password").map(str::as_bytes)),
             "update-luks" => crate::native_update_luks(&paths, required("drive"), secret("old_password"), secret("new_password")),
             "update-transmission" => crate::native_update_transmission(&paths, secret("new_password"), required("username")),
-            "upgrade-schema" => crate::native_upgrade_schema(&paths, flags.get("planned").and_then(Value::as_bool).unwrap_or(false),
-                target("service")),
             _ => Err(KeymanError::Input("keyman-command-unknown")),
         }
     })();
     match outcome {
         Ok(value) => (true, value.get("changed").cloned().unwrap_or_else(|| json!(command != "export")), Value::Null, value),
-        Err(KeymanError::Io("schema upgrade failed and rollback was incomplete")) =>
-            (false, json!(true), json!("keyman-schema-upgrade-rollback-incomplete"), json!({"rollback_complete": false})),
         Err(_) => (false, Value::Null, json!("keyman-command-failed"), Value::Null),
     }
 }

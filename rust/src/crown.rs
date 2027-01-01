@@ -2058,8 +2058,6 @@ fn prepare_rewrap(
         .map_err(|_| "keyman-service-suite-unavailable")?;
     let suite_encrypted = read_regular_file(&suite_path, MAX_KEY_FILE, "cannot read service suite")
         .map_err(|_| "keyman-service-suite-unavailable")?;
-    let suite_schema = crate::inspect_blob_schema(&suite_encrypted)
-        .map_err(|_| "keyman-service-suite-invalid")?;
     let skeleton = paths
         .read_skeleton()
         .map_err(|_| "keyman-service-suite-unavailable")?;
@@ -2111,7 +2109,7 @@ fn prepare_rewrap(
         let old = read_regular_file(&path, MAX_KEY_FILE, "cannot read service key")
             .map_err(|_| "keyman-service-key-observation-failed")?;
         let plaintext = decrypt_blob(current, &old).map_err(|_| "keyman-service-key-invalid")?;
-        let encrypted = crate::encrypt_blob_for_schema(suite_schema, new, &plaintext)
+        let encrypted = crate::encrypt_blob_v2(new, &plaintext)
             .map_err(|_| "keyman-service-key-rewrap-failed")?;
         updates.push(RewrapUpdate {
             path,
@@ -2122,7 +2120,7 @@ fn prepare_rewrap(
     let new_suite_content = format_credentials(b"service_suite", new)
         .map_err(|_| "keyman-service-suite-rewrap-failed")?;
     let encrypted_suite =
-        crate::encrypt_blob_for_schema(suite_schema, &skeleton, &new_suite_content)
+        crate::encrypt_blob_v2(&skeleton, &new_suite_content)
             .map_err(|_| "keyman-service-suite-rewrap-failed")?;
     updates.push(RewrapUpdate {
         path: suite_path,

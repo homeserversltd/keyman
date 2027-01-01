@@ -1,7 +1,5 @@
-use aes::Aes256;
 use aes_gcm::{aead::{AeadInPlace, KeyInit}, Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
-use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use serde_json::{Map, Value};
 use std::env;
 use std::ffi::{CString, OsString};
@@ -23,18 +21,10 @@ pub const BUILD_SOURCE_SHA: &str = env!("KEYMAN_BUILD_SHA");
 #[used]
 static LIVENESS_MARKER: &str = env!("KEYMAN_LIVENESS_MARKER");
 
-type Aes256CbcEncryptor = cbc::Encryptor<Aes256>;
-type Aes256CbcDecryptor = cbc::Decryptor<Aes256>;
-
-const PBKDF2_ROUNDS: u32 = 10_000;
-const SALT_LEN: usize = 8;
-const AES_BLOCK_LEN: usize = 16;
 const MAX_CRYPTO_INPUT: u64 = 64 * 1024;
 const MAX_ENCRYPTED_FILE: u64 = 1024 * 1024;
 const MAX_SERVICE_NAME: usize = 238;
-const MAX_EXPLICIT_OUTPUT_PATH: usize = 256;
 const MAX_FIELD_VALUE: usize = 511;
-const MAX_C_LINE: usize = 1023;
 const MAX_CREDENTIAL_PLAINTEXT: usize = 1023;
 const MAX_SECRET_JSON: u64 = 64 * 1024;
 const MAX_NEWKEY_STDIN: usize = b"username=\"\"\npassword=\"\"\n".len() + 2 * MAX_FIELD_VALUE;
@@ -113,52 +103,6 @@ impl Paths {
 
     pub(crate) fn fixed(&self, relative: &str) -> PathBuf {
         self.root.join(relative)
-    }
-
-    fn argument_path(&self, argument: &str) -> Result<PathBuf> {
-        let path = Path::new(argument);
-        if !self.rooted {
-            return Ok(path.to_path_buf());
-        }
-
-        let mut relative = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::RootDir => {}
-                Component::Normal(name) => relative.push(name),
-                _ => return Err(KeymanError::Input("unsafe explicit path")),
-            }
-        }
-        if relative.as_os_str().is_empty() {
-            return Err(KeymanError::Input("unsafe explicit path"));
-        }
-
-        let mut current = self.root.clone();
-        let components: Vec<_> = relative.components().collect();
-        for component in components.iter().take(components.len().saturating_sub(1)) {
-            let Component::Normal(name) = component else {
-                return Err(KeymanError::Input("unsafe explicit path"));
-            };
-            current.push(name);
-            let metadata = fs::symlink_metadata(&current)
-                .map_err(|_| KeymanError::Io("cannot inspect explicit path parent"))?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(KeymanError::Input(
-                    "explicit path parent is not a safe directory",
-                ));
-            }
-        }
-
-        let resolved = self.root.join(relative);
-        match fs::symlink_metadata(&resolved) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(KeymanError::Input("explicit path must not be a symlink"));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(KeymanError::Io("cannot inspect explicit path")),
-        }
-        Ok(resolved)
     }
 
     fn vault(&self) -> PathBuf {
@@ -337,24 +281,6 @@ pub(crate) fn read_regular_file(path: &Path, limit: u64, message: &'static str) 
     Ok(bytes)
 }
 
-fn read_input_file(path: &Path) -> Result<Vec<u8>> {
-    let file = File::open(path).map_err(|_| KeymanError::Io("cannot read input file"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| KeymanError::Io("cannot inspect input file"))?;
-    if metadata.len() > MAX_CRYPTO_INPUT {
-        return Err(KeymanError::Input("input exceeds the supported size limit"));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_CRYPTO_INPUT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| KeymanError::Io("cannot read input file"))?;
-    if bytes.len() as u64 > MAX_CRYPTO_INPUT {
-        return Err(KeymanError::Input("input exceeds the supported size limit"));
-    }
-    Ok(bytes)
-}
-
 fn write_new_exclusive(
     path: &Path,
     bytes: &[u8],
@@ -484,77 +410,6 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_with_identity(path, bytes).map(|_| ())
 }
 
-fn derive_key_iv(password: &[u8], salt: &[u8]) -> ([u8; 32], [u8; 16]) {
-    let mut derived = [0u8; 48];
-    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, PBKDF2_ROUNDS, &mut derived);
-    let mut key = [0u8; 32];
-    let mut iv = [0u8; 16];
-    key.copy_from_slice(&derived[..32]);
-    iv.copy_from_slice(&derived[32..]);
-    derived.zeroize();
-    (key, iv)
-}
-
-pub(crate) fn encrypt_blob_v1(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    if plaintext.len() > MAX_CRYPTO_INPUT as usize {
-        return Err(KeymanError::Input("input exceeds the supported size limit"));
-    }
-    let mut salt = [0u8; SALT_LEN];
-    getrandom::getrandom(&mut salt).map_err(|_| KeymanError::Crypto)?;
-    let (key, iv) = derive_key_iv(password, &salt);
-    let key = Zeroizing::new(key);
-    let iv = Zeroizing::new(iv);
-    let mut buffer = Zeroizing::new(vec![0u8; plaintext.len() + AES_BLOCK_LEN]);
-    buffer[..plaintext.len()].copy_from_slice(plaintext);
-    let encrypted = Aes256CbcEncryptor::new_from_slices(key.as_ref(), iv.as_ref())
-        .map_err(|_| KeymanError::Crypto)?
-        .encrypt_padded_mut::<Pkcs7>(&mut buffer, plaintext.len())
-        .map_err(|_| KeymanError::Crypto)?;
-    let mut output = Vec::with_capacity(16 + encrypted.len());
-    output.extend_from_slice(b"Salted__");
-    output.extend_from_slice(&salt);
-    output.extend_from_slice(encrypted);
-    Ok(output)
-}
-
-fn decrypt_blob_v1(password: &[u8], encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if encrypted.len() > MAX_ENCRYPTED_FILE as usize
-        || encrypted.len() < 16 + AES_BLOCK_LEN
-        || (encrypted.len() - 16) % AES_BLOCK_LEN != 0
-        || &encrypted[..8] != b"Salted__"
-    {
-        return Err(KeymanError::Crypto);
-    }
-    let mut salt = [0u8; SALT_LEN];
-    salt.copy_from_slice(&encrypted[8..16]);
-    let (key, iv) = derive_key_iv(password, &salt);
-    let key = Zeroizing::new(key);
-    let iv = Zeroizing::new(iv);
-    let mut buffer = Zeroizing::new(encrypted[16..].to_vec());
-    let plaintext = Aes256CbcDecryptor::new_from_slices(key.as_ref(), iv.as_ref())
-        .map_err(|_| KeymanError::Crypto)?
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
-        .map_err(|_| KeymanError::Crypto)?;
-    let result = Zeroizing::new(plaintext.to_vec());
-    Ok(result)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BlobSchema { V1, V2 }
-
-impl BlobSchema {
-    fn name(self) -> &'static str { match self { Self::V1 => "v1", Self::V2 => "v2" } }
-}
-
-pub(crate) fn inspect_blob_schema(encrypted: &[u8]) -> Result<BlobSchema> {
-    if encrypted.starts_with(b"Salted__") { Ok(BlobSchema::V1) }
-    else if encrypted.len() >= 48 && encrypted.starts_with(b"KMAN\0\x02\0\x01") {
-        v2_params(&encrypted[..48])?;
-        Ok(BlobSchema::V2)
-    }
-    else { Err(KeymanError::Crypto) }
-}
-
 fn v2_params(header: &[u8]) -> Result<Params> {
     if header.len() != 48 || &header[..8] != b"KMAN\0\x02\0\x01" {
         return Err(KeymanError::Crypto);
@@ -577,7 +432,7 @@ fn v2_key(password: &[u8], header: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(key)
 }
 
-fn encrypt_blob_v2(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn encrypt_blob_v2(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     if plaintext.len() > MAX_CRYPTO_INPUT as usize {
         return Err(KeymanError::Input("input exceeds the supported size limit"));
     }
@@ -611,15 +466,8 @@ fn decrypt_blob_v2(password: &[u8], encrypted: &[u8]) -> Result<Zeroizing<Vec<u8
     Ok(body)
 }
 
-pub(crate) fn encrypt_blob_for_schema(schema: BlobSchema, password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    match schema { BlobSchema::V1 => encrypt_blob_v1(password, plaintext), BlobSchema::V2 => encrypt_blob_v2(password, plaintext) }
-}
-
 pub(crate) fn decrypt_blob(password: &[u8], encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    match inspect_blob_schema(encrypted)? {
-        BlobSchema::V1 => decrypt_blob_v1(password, encrypted),
-        BlobSchema::V2 => decrypt_blob_v2(password, encrypted),
-    }
+    decrypt_blob_v2(password, encrypted)
 }
 
 fn validate_service(service: &str, reserve_suite: bool) -> Result<()> {
@@ -697,14 +545,10 @@ fn suite_password(paths: &Paths, skeleton: &[u8]) -> Result<Zeroizing<Vec<u8>>> 
     extract_quoted_field(&plaintext, b"password=")
 }
 
-fn encrypt_service_key(paths: &Paths, service: &str, content: &[u8], legacy: bool) -> Result<()> {
+fn encrypt_service_key(paths: &Paths, content: &[u8]) -> Result<Vec<u8>> {
     let skeleton = paths.read_skeleton()?;
-    let suite_encrypted = paths.read_key("service_suite")?;
-    let schema = if legacy { BlobSchema::V1 } else { inspect_blob_schema(&suite_encrypted)? };
-    let plaintext = decrypt_blob(&skeleton, &suite_encrypted)?;
-    let suite = extract_quoted_field(&plaintext, b"password=")?;
-    let encrypted = encrypt_blob_for_schema(schema, &suite, content)?;
-    paths.write_key(service, &encrypted)
+    let suite = suite_password(paths, &skeleton)?;
+    encrypt_blob_v2(&suite, content)
 }
 
 pub(crate) fn decrypt_service_key(paths: &Paths, service: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -717,120 +561,6 @@ pub(crate) fn decrypt_service_key(paths: &Paths, service: &str) -> Result<Zeroiz
         let suite = suite_password(paths, &skeleton)?;
         decrypt_blob(&suite, &encrypted)
     }
-}
-
-fn parse_config(data: &[u8]) -> Result<Vec<&[u8]>> {
-    if data.len() as u64 > MAX_CRYPTO_INPUT || data.contains(&0) {
-        return Err(KeymanError::Input(
-            "input exceeds the supported size limit or contains invalid bytes",
-        ));
-    }
-    let mut lines = Vec::new();
-    for line in data.split(|byte| *byte == b'\n') {
-        if line.len() > MAX_C_LINE {
-            return Err(KeymanError::Input(
-                "input line exceeds the supported size limit",
-            ));
-        }
-        lines.push(line);
-    }
-    Ok(lines)
-}
-
-fn parse_create_input(path: &Path) -> Result<(String, Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>)> {
-    let data = Zeroizing::new(read_input_file(path)?);
-    let mut service: Option<String> = None;
-    let mut username: Option<Zeroizing<Vec<u8>>> = None;
-    let mut password: Option<Zeroizing<Vec<u8>>> = None;
-    for line in parse_config(&data)? {
-        if let Some(value) = line.strip_prefix(b"service=") {
-            service = Some(
-                std::str::from_utf8(value)
-                    .map_err(|_| KeymanError::Input("input contains an invalid service name"))?
-                    .to_owned(),
-            );
-        } else if let Some(value) = line.strip_prefix(b"username=") {
-            username = Some(Zeroizing::new(value.to_vec()));
-        } else if let Some(value) = line.strip_prefix(b"password=") {
-            password = Some(Zeroizing::new(value.to_vec()));
-        }
-    }
-    let service = service.ok_or(KeymanError::Input("input is missing service"))?;
-    validate_service(&service, true)?;
-    let username = username.ok_or(KeymanError::Input("input is missing username"))?;
-    let password = password.ok_or(KeymanError::Input("input is missing password"))?;
-    validate_field_value(&username)?;
-    validate_field_value(&password)?;
-    Ok((service, username, password))
-}
-
-fn parse_decrypt_input(path: &Path) -> Result<String> {
-    let data = read_input_file(path)?;
-    for line in parse_config(&data)? {
-        if let Some(value) = line.strip_prefix(b"service=") {
-            let service = std::str::from_utf8(value)
-                .map_err(|_| KeymanError::Input("input contains an invalid service name"))?
-                .to_owned();
-            validate_service(&service, false)?;
-            return Ok(service);
-        }
-    }
-    Err(KeymanError::Input("input is missing service"))
-}
-
-fn parse_reencrypt_input(path: &Path) -> Result<(String, Zeroizing<Vec<u8>>)> {
-    let data = Zeroizing::new(read_input_file(path)?);
-    let mut service: Option<String> = None;
-    let mut password: Option<Zeroizing<Vec<u8>>> = None;
-    for line in parse_config(&data)? {
-        if let Some(value) = line.strip_prefix(b"service=") {
-            service = Some(
-                std::str::from_utf8(value)
-                    .map_err(|_| KeymanError::Input("input contains an invalid service name"))?
-                    .to_owned(),
-            );
-        } else if let Some(value) = line.strip_prefix(b"new_password=") {
-            password = Some(Zeroizing::new(value.to_vec()));
-        }
-    }
-    let service = service.ok_or(KeymanError::Input("input is missing service"))?;
-    validate_service(&service, true)?;
-    let password = password.ok_or(KeymanError::Input("input is missing new_password"))?;
-    validate_field_value(&password)?;
-    Ok((service, password))
-}
-
-fn crypto_create(paths: &Paths, input_path: &Path) -> Result<()> {
-    let (service, username, password) = parse_create_input(input_path)?;
-    let content = format_credentials(&username, &password)?;
-    let _vault_lock = exchange::vault_lock(paths)?;
-    encrypt_service_key(paths, &service, &content, true)
-}
-
-fn crypto_decrypt(paths: &Paths, input_path: &Path, output_path: &Path) -> Result<()> {
-    let service = parse_decrypt_input(input_path)?;
-    let plaintext = decrypt_service_key(paths, &service)?;
-    write_atomic(output_path, &plaintext)
-}
-
-fn crypto_reencrypt(paths: &Paths, input_path: &Path) -> Result<()> {
-    let (service, new_password) = parse_reencrypt_input(input_path)?;
-    let _vault_lock = exchange::vault_lock(paths)?;
-    let original = decrypt_service_key(paths, &service)?;
-    let username = extract_quoted_field(&original, b"username=")?;
-    let password = extract_quoted_field(&original, b"password=")?;
-    let content = format_credentials(&username, &password)?;
-    let encrypted = encrypt_blob_v1(&new_password, &content)?;
-    paths.write_key(&service, &encrypted)
-}
-
-fn crypto_encrypt_suite(paths: &Paths, input_path: &Path) -> Result<()> {
-    let content = Zeroizing::new(read_input_file(input_path)?);
-    let _vault_lock = exchange::vault_lock(paths)?;
-    let skeleton = paths.read_skeleton()?;
-    let encrypted = encrypt_blob_v1(&skeleton, &content)?;
-    let suite_path = paths.check_fixed_parent("vault/.keys/service_suite.key")?;
-    write_atomic(&suite_path, &encrypted)
 }
 
 fn generate_skeleton_secret() -> Result<Zeroizing<Vec<u8>>> {
@@ -852,12 +582,7 @@ pub(crate) fn native_newkey(
 ) -> Result<Value> {
     validate_service(service, true)?;
     let content = format_credentials(username.as_bytes(), password.as_bytes())?;
-    let _vault_lock = exchange::vault_lock(paths)?;
-    encrypt_service_key(paths, service, &content, false)?;
-    let mut receipt = receipt_base("newkey");
-    receipt.insert("service".into(), Value::String(service.to_owned()));
-    receipt.insert("secret_free".into(), Value::Bool(true));
-    Ok(Value::Object(receipt))
+    native_newkey_content(paths, service, &content, true)
 }
 
 fn validate_newkey_stdin_field(value: &[u8]) -> Result<()> {
@@ -953,12 +678,7 @@ pub(crate) fn native_newkey_bytes(paths: &Paths, service: &str, username: &[u8],
 fn native_newkey_content(paths: &Paths, service: &str, input: &[u8], replace: bool) -> Result<Value> {
     validate_service(service, true)?;
     let _vault_lock = exchange::vault_lock(paths)?;
-    let skeleton = paths.read_skeleton()?;
-    let suite_encrypted = paths.read_key("service_suite")?;
-    let schema = inspect_blob_schema(&suite_encrypted)?;
-    let suite_plaintext = decrypt_blob(&skeleton, &suite_encrypted)?;
-    let suite = extract_quoted_field(&suite_plaintext, b"password=")?;
-    let encrypted = encrypt_blob_for_schema(schema, &suite, input)?;
+    let encrypted = encrypt_service_key(paths, input)?;
     if replace {
         paths.write_key(service, &encrypted)?;
     } else {
@@ -1163,10 +883,6 @@ fn secret_json_field(document: &SecretJson, name: &str) -> Result<Zeroizing<Vec<
     Ok(Zeroizing::new(bytes.to_vec()))
 }
 
-pub(crate) fn native_rotate_suite(paths: &Paths, new_password: Option<&str>) -> Result<Value> {
-    native_rotate_suite_checked(paths, None, new_password.map(str::as_bytes))
-}
-
 pub(crate) fn native_rotate_suite_checked(
     paths: &Paths,
     expected_current: Option<&[u8]>,
@@ -1178,7 +894,6 @@ pub(crate) fn native_rotate_suite_checked(
     }
     let skeleton = paths.read_skeleton()?;
     let suite_encrypted = paths.read_key("service_suite")?;
-    let schema = inspect_blob_schema(&suite_encrypted)?;
     let suite_plaintext = decrypt_blob(&skeleton, &suite_encrypted)?;
     let current_password = extract_quoted_field(&suite_plaintext, b"password=")?;
     if expected_current.is_some_and(|expected| expected != current_password.as_slice()) {
@@ -1235,7 +950,7 @@ pub(crate) fn native_rotate_suite_checked(
         let old_encrypted =
             read_regular_file(&path, MAX_ENCRYPTED_FILE, "cannot read service key")?;
         let plaintext = decrypt_blob(&current_password, &old_encrypted)?;
-        let encrypted = encrypt_blob_for_schema(schema, &next_password, &plaintext)?;
+        let encrypted = encrypt_blob_v2(&next_password, &plaintext)?;
         updates.push((path, old_encrypted, encrypted));
     }
 
@@ -1246,7 +961,7 @@ pub(crate) fn native_rotate_suite_checked(
         "cannot read service suite key",
     )?;
     let new_suite_content = format_credentials(b"service_suite", &next_password)?;
-    let new_suite_encrypted = encrypt_blob_for_schema(schema, &skeleton, &new_suite_content)?;
+    let new_suite_encrypted = encrypt_blob_v2(&skeleton, &new_suite_content)?;
     updates.push((suite_path, old_suite_encrypted, new_suite_encrypted));
 
     let service_count = updates.len().saturating_sub(1);
@@ -1274,107 +989,6 @@ pub(crate) fn native_rotate_suite_checked(
     receipt.insert("rewrapped_services".into(), Value::from(service_count));
     receipt.insert("secret_free".into(), Value::Bool(true));
     Ok(Value::Object(receipt))
-}
-
-// Inspection never opens plaintext and never creates or modifies vault files.
-fn inspect_key_header(path: &Path) -> Result<BlobSchema> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| KeymanError::Io("cannot inspect service key"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_ENCRYPTED_FILE {
-        return Err(KeymanError::Io("service key is not a supported regular file"));
-    }
-    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path).map_err(|_| KeymanError::Io("cannot open service key"))?;
-    let opened = file.metadata().map_err(|_| KeymanError::Io("cannot inspect service key"))?;
-    if !opened.is_file() || opened.dev() != metadata.dev() || opened.ino() != metadata.ino()
-        || opened.len() != metadata.len() {
-        return Err(KeymanError::Io("service key changed during inspection"));
-    }
-    let mut header = [0u8; 48];
-    let mut count = 0;
-    while count < header.len() {
-        match file.read(&mut header[count..]) {
-            Ok(0) => break,
-            Ok(n) => count += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(KeymanError::Io("cannot read service key header")),
-        }
-    }
-    let schema = inspect_blob_schema(&header[..count])?;
-    let valid_length = match schema {
-        BlobSchema::V1 => opened.len() >= 32 && (opened.len() - 16) % 16 == 0,
-        BlobSchema::V2 => opened.len() >= 64,
-    };
-    if !valid_length { return Err(KeymanError::Crypto); }
-    Ok(schema)
-}
-
-pub(crate) fn native_upgrade_schema(paths: &Paths, planned: bool, service: Option<&str>) -> Result<Value> {
-    use std::os::unix::ffi::OsStrExt;
-    if let Some(name) = service { validate_service(name, false)?; }
-    let _guard = if planned { None } else { Some(exchange::vault_lock(paths)?) };
-    let suite_path = paths.check_fixed_parent("vault/.keys/service_suite.key")?;
-    let vault_schema = inspect_key_header(&suite_path)?;
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(paths.vault()).map_err(|_| KeymanError::Io("cannot list service keys"))? {
-        let entry = entry.map_err(|_| KeymanError::Io("cannot list service keys"))?;
-        let name = entry.file_name();
-        if !name.as_bytes().ends_with(b".key") { continue; }
-        let filename = name.to_str().ok_or(KeymanError::Input("invalid service name"))?;
-        let name = filename.strip_suffix(".key").expect("suffix checked");
-        validate_service(name, false)?;
-        if name == "service_suite" { continue; }
-        let path = paths.checked_key_path(name)?;
-        let schema = inspect_key_header(&path)?;
-        entries.push((name.to_owned(), path, schema));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some(name) = service {
-        if name != "service_suite" && !entries.iter().any(|entry| entry.0 == name) {
-            return Err(KeymanError::Io("selected service key does not exist"));
-        }
-        entries.retain(|entry| entry.0 == name);
-    }
-    entries.insert(0, ("service_suite".to_owned(), suite_path, vault_schema));
-    let already_current: Vec<_> = entries.iter().filter(|entry| entry.2 == BlobSchema::V2).map(|entry| entry.0.clone()).collect();
-    let would_upgrade: Vec<_> = entries.iter().filter(|entry| entry.2 == BlobSchema::V1).map(|entry| entry.0.clone()).collect();
-    if planned || would_upgrade.is_empty() {
-        return Ok(serde_json::json!({"ok": true, "operation": "upgrade-schema", "planned": planned,
-            "changed": false, "vault_schema": vault_schema.name(), "target_schema": "v2",
-            "target_suite": "aes-256-gcm-argon2id", "already_current": already_current,
-            "would_upgrade": would_upgrade, "upgraded": [], "secret_free": true}));
-    }
-    let skeleton = paths.read_skeleton()?;
-    let suite_encrypted = paths.read_key("service_suite")?;
-    let suite_plaintext = decrypt_blob(&skeleton, &suite_encrypted)?;
-    let suite = extract_quoted_field(&suite_plaintext, b"password=")?;
-    let mut updates = Vec::new();
-    for (name, path, schema) in &entries {
-        if *schema == BlobSchema::V2 { continue; }
-        let old = read_regular_file(path, MAX_ENCRYPTED_FILE, "cannot read service key")?;
-        if inspect_blob_schema(&old)? != *schema { return Err(KeymanError::Io("service key changed during upgrade")); }
-        let password: &[u8] = if name == "service_suite" { &skeleton } else { &suite };
-        let plaintext = decrypt_blob(password, &old)?;
-        let new = encrypt_blob_for_schema(BlobSchema::V2, password, &plaintext)?;
-        let roundtrip = decrypt_blob(password, &new)?;
-        if *plaintext != *roundtrip { return Err(KeymanError::Crypto); }
-        updates.push((name.clone(), path.clone(), old, new));
-    }
-    let mut written = 0;
-    for (_, path, _, new) in &updates {
-        if let Err(error) = write_atomic(path, new) {
-            let mut incomplete = false;
-            for (_, restore_path, old, _) in updates[..written].iter().rev() {
-                if write_atomic(restore_path, old).is_err() { incomplete = true; }
-            }
-            return if incomplete { Err(KeymanError::Io("schema upgrade failed and rollback was incomplete")) } else { Err(error) };
-        }
-        written += 1;
-    }
-    let upgraded: Vec<_> = updates.into_iter().map(|entry| entry.0).collect();
-    Ok(serde_json::json!({"ok": true, "operation": "upgrade-schema", "planned": false,
-        "changed": !upgraded.is_empty(), "vault_schema": "v2", "target_schema": "v2",
-        "target_suite": "aes-256-gcm-argon2id", "already_current": already_current,
-        "would_upgrade": would_upgrade, "upgraded": upgraded, "secret_free": true}))
 }
 
 fn validate_luks_drive(drive: &str) -> Result<()> {
@@ -2003,7 +1617,7 @@ fn emit_receipt(value: Value) {
 fn root_options() -> Vec<&'static str> {
     let mut verbs: Vec<_> = schema::SchemaRegistry::global().commands()
         .filter_map(|entry| entry.command).collect();
-    verbs.extend(["version", "schema", "alkahest", "crypto"]);
+    verbs.extend(["version", "schema", "alkahest"]);
     verbs
 }
 
@@ -2041,7 +1655,6 @@ fn print_help(verb: &str) -> bool {
         let example = match command {
             "newkey" => format!("keyman {command} <{first_target}> --stdin"),
             "init-suite" | "rotate-suite" => format!("keyman {command} --stdin"),
-            "upgrade-schema" => format!("keyman {command} --planned"),
             "admin-password" => format!("keyman {command} < payload.json"),
             "update-luks" | "update-transmission" => "keyman alkahest < envelope.json".into(),
             "export" | "delete" => format!("keyman {command} <{first_target}>"),
@@ -2078,8 +1691,6 @@ fn print_help(verb: &str) -> bool {
         "version" => "Print the binary source version.\nChanges nothing.\n\nOptions: (none)\n\nExample: keyman version",
         "schema" => "Inspect the embedded schemas.\nChanges nothing.\n\nOptions: schema id or command\n\nExamples:\n  keyman schema\n  keyman schema keyman.command.v1",
         "alkahest" => "Read a Keyman command envelope from standard input.\nThe selected transition may change state.\n\nInput: keyman.command.v1 JSON\n\nExamples:\n  keyman alkahest < envelope.json\n  keyman schema keyman.command.v1",
-        "crypto" => "ABI v1 crypto compatibility interface.\nUses input files and existing vault paths.\n\nVerbs: create  decrypt  reencrypt  encrypt_suite_key\n\nExamples:\n  keyman crypto create input_file\n  keyman crypto decrypt input_file output_file",
-        "create" | "decrypt" | "reencrypt" | "encrypt_suite_key" => "ABI v1 crypto compatibility verb.\nUses input files and existing vault paths.\n\nVerbs: create  decrypt  reencrypt  encrypt_suite_key\n\nExample: keyman crypto --help",
         _ => return false,
     };
     println!("{text}");
@@ -2117,18 +1728,6 @@ fn run_init_suite_cli(args: &[String]) -> Result<()> {
 }
 
 fn run_newkey_cli(args: &[String]) -> Result<()> {
-    if let [service, username, password] = args {
-        if args.iter().all(|arg| !arg.starts_with('-')) {
-            let paths = Paths::from_environment()?;
-            let receipt = native_newkey(&paths, service, username, password)?;
-            emit_receipt(alkahest::wrap_cli_receipt(
-                "newkey", receipt, serde_json::json!({"service": service, "username": username}),
-                alkahest::Redactor::from_secrets(&[password.as_bytes()]),
-            ));
-            return Ok(());
-        }
-    }
-
     let (mut service, mut stdin, mut replace) = (None, false, false);
     let refuse = || usage_refusal(
         "newkey", "<redacted-secret-arg>", vec!["<service>", "--stdin", "--replace"],
@@ -2159,40 +1758,6 @@ fn run_internal_cleanup(args: &[String]) -> Result<()> {
     exchange::cleaner(&paths, fd)
 }
 
-fn run_crypto(paths: &Paths, args: &[String]) -> Result<()> {
-    let Some(verb) = args.first().map(String::as_str) else {
-        return Err(KeymanError::Usage("missing crypto verb"));
-    };
-    match verb {
-        "create" if args.len() == 2 => {
-            let input = paths.argument_path(&args[1])?;
-            crypto_create(paths, &input)
-        }
-        "decrypt" if args.len() == 3 => {
-            if args[2].as_bytes().len() >= MAX_EXPLICIT_OUTPUT_PATH {
-                return Err(KeymanError::Input(
-                    "output path exceeds the supported size limit",
-                ));
-            }
-            let input = paths.argument_path(&args[1])?;
-            let output = paths.argument_path(&args[2])?;
-            crypto_decrypt(paths, &input, &output)
-        }
-        "reencrypt" if args.len() == 2 => {
-            let input = paths.argument_path(&args[1])?;
-            crypto_reencrypt(paths, &input)
-        }
-        "encrypt_suite_key" if args.len() == 2 => {
-            let input = paths.argument_path(&args[1])?;
-            crypto_encrypt_suite(paths, &input)
-        }
-        "create" | "decrypt" | "reencrypt" | "encrypt_suite_key" => {
-            Err(KeymanError::Usage("invalid crypto arguments"))
-        }
-        _ => Err(KeymanError::Usage("unknown crypto verb")),
-    }
-}
-
 fn run(args: &mut [String]) -> Result<()> {
     if args.first().is_some_and(|arg| arg == "__cleanup_export") {
         return run_internal_cleanup(args);
@@ -2215,15 +1780,14 @@ fn run(args: &mut [String]) -> Result<()> {
         }
         return usage_refusal("help", &args[1], root_options(), "keyman --help".into());
     }
-    if (args.len() == 2 || !matches!(args[0].as_str(), "init-suite" | "newkey" | "rotate-suite"))
+    if (args.len() == 2 || !matches!(args[0].as_str(), "init-suite" | "newkey" | "rotate-suite" | "update-luks" | "update-transmission"))
         && args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
         if print_help(&args[0]) {
             return Ok(());
         }
     }
     let registry = schema::SchemaRegistry::global();
-    if !root_options().contains(&args[0].as_str())
-        && !matches!(args[0].as_str(), "create" | "decrypt" | "reencrypt" | "encrypt_suite_key") {
+    if !root_options().contains(&args[0].as_str()) {
         return usage_refusal("keyman", &args[0], root_options(), "keyman --help".into());
     }
     if args[0] == "schema" && (args.len() > 2 || (args.len() == 2 && registry.get(&args[1]).is_none())) {
@@ -2232,30 +1796,6 @@ fn run(args: &mut [String]) -> Result<()> {
     }
     if matches!(args[0].as_str(), "version" | "alkahest") && args.len() != 1 {
         return usage_refusal(&args[0], &args[1], vec![], format!("keyman {} --help", args[0]));
-    }
-    if args[0] == "upgrade-schema" {
-        let mut planned = false;
-        let mut service: Option<&str> = None;
-        let mut index = 1;
-        while index < args.len() {
-            match args[index].as_str() {
-                "--planned" if !planned => { planned = true; index += 1; }
-                "--service" if service.is_none() && index + 1 < args.len() && !args[index + 1].starts_with('-') => {
-                    service = Some(&args[index + 1]); index += 2;
-                }
-                token => return usage_refusal("upgrade-schema", token, vec!["--planned", "--service <name>"], "keyman upgrade-schema --help".into()),
-            }
-        }
-        if let Some(name) = service {
-            if validate_service(name, false).is_err() {
-                return usage_refusal("upgrade-schema", name, vec!["--planned", "--service <name>"], "keyman upgrade-schema --help".into());
-            }
-        }
-        let paths = Paths::from_environment()?;
-        let result = native_upgrade_schema(&paths, planned, service)?;
-        let target = service.map_or(Value::Null, |name| serde_json::json!({"service": name}));
-        emit_receipt(alkahest::wrap_cli_receipt("upgrade-schema", result, target, alkahest::Redactor::default()));
-        return Ok(());
     }
     if matches!(args[0].as_str(), "export" | "delete") && (args.len() != 2 || args[1].starts_with('-')) {
         let token = args.get(1).map(String::as_str).unwrap_or("<missing service>");
@@ -2284,16 +1824,14 @@ fn run(args: &mut [String]) -> Result<()> {
             return usage_refusal(&args[0], token, expected.to_vec(), format!("keyman {} --help", args[0]));
         }
     }
-    let refusal_options = match args[0].as_str() {
-        "admin-password" if args.len() != 1 => Some(vec!["< payload.json"]),
-        "rotate-suite" if args.len() > 2
-            || (args.len() == 2 && args[1].starts_with('-') && args[1] != "--stdin") => Some(vec!["--stdin"]),
-        "update-luks" if args.len() != 4 => Some(vec!["<drive>", "<old_password>", "<new_password>"]),
-        "update-transmission" if args.len() != 3 => Some(vec!["<new_password>", "<username>"]),
-        _ => None,
-    };
-    if let Some(options) = refusal_options {
-        return usage_refusal(&args[0], "<redacted-secret-arg>", options, format!("keyman {} --help", args[0]));
+    if args[0] == "admin-password" && args.len() != 1 {
+        return usage_refusal("admin-password", "<redacted-secret-arg>", vec!["< payload.json"], "keyman admin-password --help".into());
+    }
+    if args[0] == "rotate-suite" && (args.len() != 2 || args[1] != "--stdin") {
+        return usage_refusal("rotate-suite", "<redacted-secret-arg>", vec!["--stdin"], "keyman rotate-suite --help".into());
+    }
+    if matches!(args[0].as_str(), "update-luks" | "update-transmission") {
+        return usage_refusal(&args[0], "<redacted-secret-arg>", vec!["alkahest < envelope.json"], format!("keyman {} --help", args[0]));
     }
     if args[0] == "init-suite" {
         return run_init_suite_cli(&args[1..]);
@@ -2323,44 +1861,7 @@ fn run(args: &mut [String]) -> Result<()> {
     if crown::is_verb(args[0].as_str()) {
         return Err(KeymanError::CrownExit(crown::run(args)));
     }
-    if args[0] == "update-luks" {
-        let drive = args
-            .get(1)
-            .ok_or(KeymanError::Usage("invalid update-luks arguments"))?;
-        validate_luks_drive(drive)?;
-        if args.len() != 4 {
-            return Err(KeymanError::Usage("invalid update-luks arguments"));
-        }
-        validate_nonempty_field(&args[2], "old password must not be empty")?;
-        validate_nonempty_field(&args[3], "new password must not be empty")?;
-        let _ = format_credentials(drive.as_bytes(), args[3].as_bytes())?;
-        let paths = Paths::from_environment()?;
-        let receipt = native_update_luks(&paths, drive, &args[2], &args[3])?;
-        emit_receipt(alkahest::wrap_cli_receipt("update-luks", receipt, serde_json::json!({"drive": drive}), alkahest::Redactor::from_secrets(&[args[2].as_bytes(), args[3].as_bytes()])));
-        return Ok(());
-    }
-    if args[0] == "update-transmission" {
-        if args.len() != 3 {
-            return Err(KeymanError::Usage("invalid update-transmission arguments"));
-        }
-        validate_nonempty_field(&args[1], "new password must not be empty")?;
-        validate_nonempty_field(&args[2], "username must not be empty")?;
-        let _ = format_credentials(args[2].as_bytes(), args[1].as_bytes())?;
-        let paths = Paths::from_environment()?;
-        let receipt = native_update_transmission(&paths, &args[1], &args[2])?;
-        emit_receipt(alkahest::wrap_cli_receipt("update-transmission", receipt, serde_json::json!({"username": args[2]}), alkahest::Redactor::from_secrets(&[args[1].as_bytes()])));
-        return Ok(());
-    }
     let paths = Paths::from_environment()?;
-    if args[0] == "crypto" {
-        return run_crypto(&paths, &args[1..]);
-    }
-    if matches!(
-        args[0].as_str(),
-        "create" | "decrypt" | "reencrypt" | "encrypt_suite_key"
-    ) {
-        return run_crypto(&paths, args);
-    }
     match args[0].as_str() {
         "export" if args.len() == 2 => {
             let receipt = native_export(&paths, &args[1])?;
@@ -2383,14 +1884,6 @@ fn run(args: &mut [String]) -> Result<()> {
             )?;
             emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({}), alkahest::Redactor::from_secrets(&[current.as_slice(), next.as_slice()])));
             Ok(())
-        }
-        "rotate-suite" if args.len() == 1 || args.len() == 2 => {
-            let receipt = native_rotate_suite(&paths, args.get(1).map(String::as_str))?;
-            emit_receipt(alkahest::wrap_cli_receipt("rotate-suite", receipt, serde_json::json!({}), alkahest::Redactor::from_secrets(&[args.get(1).map_or(&[][..], |password| password.as_bytes())])));
-            Ok(())
-        }
-        "export" | "delete" | "rotate-suite" => {
-            Err(KeymanError::Usage("invalid arguments"))
         }
         _ => Err(KeymanError::Usage("invalid arguments")),
     }
