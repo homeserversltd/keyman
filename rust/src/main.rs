@@ -1,4 +1,4 @@
-use aes_gcm::{aead::{AeadInPlace, KeyInit}, Aes256Gcm, Nonce};
+use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use serde_json::{Map, Value};
 use std::env;
@@ -445,7 +445,8 @@ pub(crate) fn encrypt_blob_v2(password: &[u8], plaintext: &[u8]) -> Result<Vec<u
     let key = v2_key(password, &header)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| KeymanError::Crypto)?;
     let mut body = Zeroizing::new(plaintext.to_vec());
-    cipher.encrypt_in_place(Nonce::from_slice(&header[36..48]), &header, &mut *body)
+    let nonce = Nonce::try_from(&header[36..48]).map_err(|_| KeymanError::Crypto)?;
+    cipher.encrypt_in_place(&nonce, &header, &mut *body)
         .map_err(|_| KeymanError::Crypto)?;
     let mut output = Vec::with_capacity(48 + body.len());
     output.extend_from_slice(&header);
@@ -461,7 +462,8 @@ fn decrypt_blob_v2(password: &[u8], encrypted: &[u8]) -> Result<Zeroizing<Vec<u8
     let key = v2_key(password, header)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| KeymanError::Crypto)?;
     let mut body = Zeroizing::new(encrypted[48..].to_vec());
-    cipher.decrypt_in_place(Nonce::from_slice(&header[36..48]), header, &mut *body)
+    let nonce = Nonce::try_from(&header[36..48]).map_err(|_| KeymanError::Crypto)?;
+    cipher.decrypt_in_place(&nonce, header, &mut *body)
         .map_err(|_| KeymanError::Crypto)?;
     Ok(body)
 }
