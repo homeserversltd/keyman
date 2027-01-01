@@ -18,6 +18,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_CROWN_INPUT: u64 = 64 * 1024;
 const MAX_KEY_FILE: u64 = 1024 * 1024;
+const VAULT_KEY_PATH: &str = "root/key/vault.key";
 
 pub(crate) fn is_verb(value: &str) -> bool {
     matches!(
@@ -1450,7 +1451,7 @@ fn plan_and_apply_device(
 
 fn read_birth_key(paths: &Paths) -> std::result::Result<Zeroizing<Vec<u8>>, &'static str> {
     let path = paths
-        .check_fixed_parent("root/key/vault-birth.key")
+        .check_fixed_parent(VAULT_KEY_PATH)
         .map_err(|_| "keyman-vault-birth-key-unavailable")?;
     let key = read_regular_file(&path, 64 * 1024, "cannot read vault birth key")
         .map_err(|_| "keyman-vault-birth-key-unavailable")?;
@@ -1692,7 +1693,7 @@ fn create_key_operation(
                 );
             }
         };
-        let birth_file = paths.fixed("root/key/vault-birth.key");
+        let birth_file = paths.fixed(VAULT_KEY_PATH);
         let outcome = plan_and_apply_device(
             device,
             "vault",
@@ -1990,7 +1991,7 @@ fn update_key_operation(
     } else {
         None
     };
-    let birth_file = is_vault.then(|| paths.fixed("root/key/vault-birth.key"));
+    let birth_file = is_vault.then(|| paths.fixed(VAULT_KEY_PATH));
     let outcome = plan_and_apply_device(
         device,
         if is_vault { "vault" } else { "explicit" },
