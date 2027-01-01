@@ -2545,18 +2545,93 @@ fn restart_units(paths: &Paths) -> Value {
     Value::Object(statuses)
 }
 
+const VAULT_SLOT2_UPDATE_FAILED: &str = "keyman-vault-slot2-update-failed";
+
+fn observe_vault_slot2(paths: &Paths) -> Result<Option<(Device, LuksSnapshot)>, &'static str> {
+    if paths.rooted {
+        return Ok(None);
+    }
+    match fs::symlink_metadata("/dev/mapper/vault") {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(VAULT_SLOT2_UPDATE_FAILED),
+    }
+    let device = vault_backing(paths).map_err(|_| VAULT_SLOT2_UPDATE_FAILED)?;
+    // inspect_luks reports 8 slots for LUKS1 and 32 for LUKS2.
+    let snapshot = inspect_luks(&device)
+        .map_err(|_| VAULT_SLOT2_UPDATE_FAILED)?
+        .filter(|snapshot| snapshot.total == 32)
+        .ok_or(VAULT_SLOT2_UPDATE_FAILED)?;
+    Ok(Some((device, snapshot)))
+}
+
+fn update_vault_slot2(paths: &Paths, old: &[u8], new: &[u8]) -> Result<&'static str, &'static str> {
+    let Some((device, snapshot)) = observe_vault_slot2(paths)? else {
+        return Ok("absent");
+    };
+    let mut changed = false;
+    let written = if snapshot.enabled.contains(&2) {
+        if !test_auth_passphrase(&device, old, None, Some(2))
+            .map_err(|_| VAULT_SLOT2_UPDATE_FAILED)?
+        {
+            return Err("keyman-vault-slot2-passphrase-mismatch");
+        }
+        // Use the slot's own passphrase to change it in place, never kill and re-add.
+        issue_key_change(&device, 2, old, None, new, true, &mut changed)
+    } else {
+        let key_path = paths
+            .check_fixed_parent(VAULT_KEY_PATH)
+            .map_err(|_| VAULT_SLOT2_UPDATE_FAILED)?;
+        match fs::symlink_metadata(&key_path) {
+            Ok(_) => {
+                let key = read_birth_key(paths).map_err(|_| VAULT_SLOT2_UPDATE_FAILED)?;
+                if !snapshot.enabled.contains(&1)
+                    || !test_auth_passphrase(&device, &key, Some(&key_path), Some(1))
+                        .map_err(|_| VAULT_SLOT2_UPDATE_FAILED)?
+                {
+                    return Err(VAULT_SLOT2_UPDATE_FAILED);
+                }
+                issue_key_change(&device, 2, &key, Some(&key_path), new, false, &mut changed)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                issue_key_change(&device, 2, old, None, new, false, &mut changed)
+            }
+            Err(_) => return Err(VAULT_SLOT2_UPDATE_FAILED),
+        }
+    }
+    .map_err(|_| VAULT_SLOT2_UPDATE_FAILED)?;
+    if !written
+        || !test_auth_passphrase(&device, new, None, Some(2))
+            .map_err(|_| VAULT_SLOT2_UPDATE_FAILED)?
+    {
+        return Err(VAULT_SLOT2_UPDATE_FAILED);
+    }
+    Ok("updated")
+}
+
+fn vault_slot2_pending(paths: &Paths) -> &'static str {
+    if paths.rooted {
+        "absent"
+    } else {
+        "not_attempted"
+    }
+}
+
 fn admin_password_refusal(planned: bool, signal: &str) -> Value {
-    let (sunshine, hermes_dashboard) =
-        paths().map_or(("not_attempted", "not_attempted"), |paths| {
+    let (sunshine, hermes_dashboard, vault_slot2) =
+        paths().map_or(("not_attempted", "not_attempted", "not_attempted"), |paths| {
             (
                 sunshine_status_before_update(&paths, "not_attempted"),
                 hermes_dashboard_status_before_update(&paths, "not_attempted"),
+                vault_slot2_pending(&paths),
             )
         });
     failure_receipt("admin-password", planned, false, signal, json!({
         "sunshine": sunshine,
         "hermes_dashboard": hermes_dashboard,
+        "vault_slot2": vault_slot2,
         "steps": [
+            { "step": "vault-slot2", "status": vault_slot2 },
             { "step": "sunshine-owner", "status": sunshine },
             { "step": "hermes-dashboard-owner", "status": hermes_dashboard },
         ],
@@ -2627,6 +2702,7 @@ fn admin_steps(
     verify_status: &str,
     suite_status: &str,
     owner_status: &str,
+    vault_slot2_status: &str,
     samba_status: &str,
     sunshine_status: &str,
     hermes_dashboard_status: &str,
@@ -2655,6 +2731,7 @@ fn admin_steps(
             steps.push(json!({ "step": "rollback", "status": status }));
         }
     }
+    steps.push(json!({ "step": "vault-slot2", "status": vault_slot2_status }));
     steps.push(json!({ "step": "samba-owner", "status": samba_status }));
     steps.push(json!({ "step": "sunshine-owner", "status": sunshine_status }));
     steps.push(json!({ "step": "hermes-dashboard-owner", "status": hermes_dashboard_status }));
@@ -2675,6 +2752,7 @@ fn admin_steps(
 }
 
 fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) -> Value {
+    let vault_slot2_pending = vault_slot2_pending(paths);
     let sunshine_pending = || sunshine_status_before_update(paths, "not_attempted");
     let hermes_dashboard_pending = hermes_dashboard_status_before_update(paths, "not_attempted");
     let samba_available = find_executable("smbpasswd").is_some();
@@ -2687,6 +2765,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             "not_attempted",
             "not_attempted",
             "unavailable",
+            vault_slot2_pending,
             if samba_available {
                 "not_attempted"
             } else {
@@ -2704,7 +2783,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             planned,
             false,
             "keyman-chpasswd-unavailable",
-            json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "steps": steps }),
+            json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "vault_slot2": vault_slot2_pending, "steps": steps }),
         );
     }
     let vault_guard = if planned {
@@ -2721,6 +2800,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     "not_attempted",
                     "not_attempted",
                     "not_attempted",
+                    vault_slot2_pending,
                     if samba_available { "not_attempted" } else { "absent" },
                     sunshine,
                     hermes_dashboard_pending,
@@ -2734,7 +2814,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     planned,
                     false,
                     "keyman-vault-lock-unavailable",
-                    json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "steps": steps }),
+                    json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "vault_slot2": vault_slot2_pending, "steps": steps }),
                 );
             }
         }
@@ -2750,6 +2830,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "failed",
                 "not_attempted",
                 "not_attempted",
+                vault_slot2_pending,
                 if samba_available {
                     "not_attempted"
                 } else {
@@ -2767,7 +2848,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 planned,
                 false,
                 signal,
-                json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "steps": steps }),
+                json!({ "sunshine": sunshine, "hermes_dashboard": hermes_dashboard_pending, "vault_slot2": vault_slot2_pending, "steps": steps }),
             );
         }
     };
@@ -2784,6 +2865,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "verified",
                 "prepared",
                 "not_attempted",
+                vault_slot2_pending,
                 "refused_rooted_config_missing",
                 sunshine,
                 hermes_dashboard_pending,
@@ -2803,6 +2885,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                     "samba": "refused_rooted_config_missing",
                     "sunshine": sunshine,
                     "hermes_dashboard": hermes_dashboard_pending,
+                    "vault_slot2": vault_slot2_pending,
                     "steps": steps,
                 }),
             );
@@ -2812,6 +2895,9 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         let service_statuses = vec!["planned"; service_count];
         let sunshine = sunshine_status_before_update(paths, "planned");
         let hermes_dashboard = hermes_dashboard_status_before_update(paths, "planned");
+        let vault_slot2_result = observe_vault_slot2(paths)
+            .map(|observed| if observed.is_some() { "planned" } else { "absent" });
+        let vault_slot2 = vault_slot2_result.unwrap_or("failed");
         let steps = admin_steps(
             paths,
             &services,
@@ -2819,6 +2905,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             "verified",
             "planned",
             "planned",
+            vault_slot2,
             if samba_available { "planned" } else { "absent" },
             sunshine,
             hermes_dashboard,
@@ -2827,20 +2914,20 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             None,
             false,
         );
-        return success_receipt(
-            "admin-password",
-            true,
-            false,
-            json!({
-                "rewrapped_services": service_count,
-                "owner_password": "planned",
-                "samba": if samba_available { "planned" } else { "absent" },
-                "runtime_restarts": if paths.rooted { "skipped_rooted_isolation" } else { "planned" },
-                "sunshine": sunshine,
-                "hermes_dashboard": hermes_dashboard,
-                "steps": steps,
-            }),
-        );
+        let details = json!({
+            "rewrapped_services": service_count,
+            "owner_password": "planned",
+            "samba": if samba_available { "planned" } else { "absent" },
+            "runtime_restarts": if paths.rooted { "skipped_rooted_isolation" } else { "planned" },
+            "sunshine": sunshine,
+            "hermes_dashboard": hermes_dashboard,
+            "vault_slot2": vault_slot2,
+            "steps": steps,
+        });
+        return match vault_slot2_result {
+            Ok(_) => success_receipt("admin-password", true, false, details),
+            Err(signal) => failure_receipt("admin-password", true, false, signal, details),
+        };
     }
     if let Err((written, signal)) = commit_rewrap(&updates) {
         let restored = restore_updates(&updates, written);
@@ -2885,6 +2972,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             "verified",
             suite_status,
             "not_attempted",
+            vault_slot2_pending,
             if samba_available {
                 "not_attempted"
             } else {
@@ -2912,6 +3000,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "rollback_complete": restored,
                 "sunshine": sunshine,
                 "hermes_dashboard": hermes_dashboard_pending,
+                "vault_slot2": vault_slot2_pending,
                 "steps": steps,
             }),
         );
@@ -2932,6 +3021,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             "verified",
             status,
             "failed",
+            vault_slot2_pending,
             if samba_available {
                 "not_attempted"
             } else {
@@ -2961,10 +3051,13 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
                 "samba": if samba_available { "not_attempted" } else { "absent" },
                 "sunshine": sunshine,
                 "hermes_dashboard": hermes_dashboard_pending,
+                "vault_slot2": vault_slot2_pending,
                 "steps": steps,
             }),
         );
     }
+    let vault_slot2_result = update_vault_slot2(paths, old.as_bytes(), new.as_bytes());
+    let vault_slot2 = vault_slot2_result.unwrap_or("failed");
     let sunshine = match update_sunshine_state(paths, new) {
         None => "absent",
         Some(true) => "updated",
@@ -2998,6 +3091,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         "verified",
         "rewritten",
         "updated",
+        vault_slot2,
         samba,
         sunshine,
         hermes_dashboard,
@@ -3012,10 +3106,13 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
         "samba": samba,
         "sunshine": sunshine,
         "hermes_dashboard": hermes_dashboard,
+        "vault_slot2": vault_slot2,
         "runtime_restarts": restarts,
         "steps": steps,
     });
-    if hermes_dashboard == "failed" {
+    if let Err(signal) = vault_slot2_result {
+        failure_receipt("admin-password", false, true, signal, details)
+    } else if hermes_dashboard == "failed" {
         failure_receipt("admin-password", false, true, "keyman-hermes-dashboard-password-update-failed", details)
     } else if sunshine == "failed" {
         failure_receipt("admin-password", false, true, "keyman-sunshine-password-update-failed", details)
