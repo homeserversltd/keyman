@@ -35,8 +35,8 @@
   "six_lines": {
     "declared": "Caller declares flip-breaker with keyman.command.v1 and commands/flip-breaker, supplying the owner password through protected input and an explicit confirmation.",
     "admitted": "keyman alkahest admits keyman.command.v1 and resolves the command through the cooked-in schema while preserving authority and custody rules.",
-    "struck": "With confirm_evict_factory_skeleton_key set to true, rotate ownership credentials atomically, verifying the owner's passphrase unlocks LUKS slot 2 before evicting the factory Skeleton Key from slot 0 and preserving slot 1.",
-    "done": "The native operation completes or reports its failure; a slot 2 mismatch leaves slot 0 untouched, and no secret is included in the result.",
+    "struck": "Require confirm_evict_factory_skeleton_key to be true. Verify that owner_password unlocks service_suite.key, differs from the current /root/key/skeleton.key, and unlocks LUKS2 slot 2 on live hosts. Re-read and re-verify both key files under vault_lock before writing. In order: re-encrypt service_suite.key and rotate /root/key/skeleton.key; align the Unix root password via chpasswd on stdin; evict LUKS2 slot 0 idempotently, preserving slot 1 (/root/key/vault.key) and verifying slot 2 remains usable.",
+    "done": "The host-custody operation completes or reports failure without emitting secrets. A pre-check mismatch leaves slot 0 untouched. On a handled error during either key-file write, chpasswd, or slot-0 eviction, restore /root/key/skeleton.key and /vault/.keys/service_suite.key to their pre-lock bytes and report rollback_complete. If slot 0 is already absent, report already_evicted; a repeat still rotates the skeleton key, re-wraps the suite key, and aligns root. A hard power loss between the key-file renames requires offline recovery via LUKS slot 1 and keyman init-suite. Where configured on HomeServer, caduceus/sbin separately aligns Backblaze Restic custody after the Keyman operation succeeds.",
     "received": "keyman alkahest emits the outcome as a secret-free keyman.receipt.v1.",
     "home": "The caller reads the secret-free keyman.receipt.v1 for flip-breaker."
   },
