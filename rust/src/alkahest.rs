@@ -175,18 +175,8 @@ fn redact_value(value: &mut Value) {
     *value = Value::String(REDACTED.to_owned());
 }
 
-fn read_zoned_target<'a>(document: &'a Value, key: &str, legacy: &str) -> Option<&'a Value> {
-    // An explicitly present canonical field, even if invalid, wins over the alias.
-    document.get("target").and_then(Value::as_object)
-        .and_then(|target| target.get(key)).or_else(|| document.pointer(legacy))
-}
-
-fn target_field<'a>(input: &'a Value, command: &str, key: &str) -> Option<&'a Value> {
-    match (command, key) {
-        ("create-key", "scope") => read_zoned_target(input, key, "/target/target"),
-        ("newkey", "username") => read_zoned_target(input, key, "/flags/username"),
-        _ => input.get("target").and_then(|room| room.get(key)),
-    }
+fn target_field<'a>(input: &'a Value, key: &str) -> Option<&'a Value> {
+    input.get("target").and_then(|room| room.get(key))
 }
 
 fn matches_type(value: &Value, kind: &Value) -> bool {
@@ -214,7 +204,7 @@ fn matches_declaration(value: &Value, declaration: &Value) -> bool {
         })
 }
 
-fn valid_fields(input: &Value, command: &str, schema: &Value) -> bool {
+fn valid_fields(input: &Value, schema: &Value) -> bool {
     if input.get("routine").is_some_and(|room| !room.is_null())
         || ["target", "flags"].iter().any(|name| input.get(name).is_some_and(|room| !room.is_null() && !room.is_object()))
     {
@@ -227,7 +217,7 @@ fn valid_fields(input: &Value, command: &str, schema: &Value) -> bool {
         };
         fields.iter().all(|(key, declaration)| {
             let mandatory = required.iter().any(|name| name.as_str() == Some(key));
-            let value = if name == "target" { target_field(input, command, key) }
+            let value = if name == "target" { target_field(input, key) }
                 else { input.get(name).and_then(|room| room.get(key)) };
             match value {
                 None => !mandatory,
@@ -267,7 +257,7 @@ pub(crate) fn run() -> i32 {
     };
     let flags = input.0.get("flags").and_then(Value::as_object);
     let mut redactor = Redactor::from_flags(command, flags);
-    let valid = serde_json::from_str(seat.json).is_ok_and(|schema| valid_fields(&input.0, command, &schema));
+    let valid = serde_json::from_str(seat.json).is_ok_and(|schema| valid_fields(&input.0, &schema));
     let (ok, changed, signal, payload) = if valid {
         dispatch(&input.0, command, flags)
     } else {
@@ -281,7 +271,7 @@ pub(crate) fn run() -> i32 {
 fn dispatch(input: &Value, command: &str, flags: Option<&Map<String, Value>>) -> (bool, Value, Value, Value) {
     let empty = Map::new();
     let flags = flags.unwrap_or(&empty); // Only absent/null reached this point without an object.
-    let target = |key| target_field(input, command, key).and_then(Value::as_str);
+    let target = |key| target_field(input, key).and_then(Value::as_str);
     let required = |key| target(key).expect("validated target field");
     let flag = |key| flags.get(key).and_then(Value::as_str);
     let secret = |key| flag(key).expect("validated secret field");
@@ -303,6 +293,7 @@ fn dispatch(input: &Value, command: &str, flags: Option<&Map<String, Value>>) ->
     let outcome = (|| -> crate::Result<Value> {
         let paths = Paths::from_environment()?;
         match command {
+            "init-suite" => crate::native_init_suite(&paths, secret("password").as_bytes()),
             "newkey" => crate::native_newkey_bytes(&paths, required("service"), required("username").as_bytes(),
                 secret("password").as_bytes(), flags.get("replace").and_then(Value::as_bool).unwrap_or(false)),
             "export" => crate::native_export(&paths, required("service")),
@@ -341,7 +332,7 @@ fn utc_timestamp(epoch_seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-pub(crate) fn wrap_cli_receipt(command: &str, mut legacy_receipt: Value, mut target: Value, mut redactor: Redactor) -> Value {
+pub(crate) fn wrap_cli_receipt(command: &str, mut result: Value, mut target: Value, mut redactor: Redactor) -> Value {
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let intent = format!("cli:{command}:{}:{}", std::process::id(), epoch.as_nanos());
     let mut envelope = json!({"schema": "keyman.command.v1", "intent_id": intent, "transition": command,
@@ -350,8 +341,8 @@ pub(crate) fn wrap_cli_receipt(command: &str, mut legacy_receipt: Value, mut tar
         redactor.scrub(&mut target, "envelope.target");
         envelope["target"] = target;
     }
-    let ok = legacy_receipt.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let changed = legacy_receipt.get("changed").cloned().unwrap_or_else(|| Value::Bool(ok && command != "export"));
-    let signal = legacy_receipt.as_object_mut().and_then(|legacy| legacy.remove("first_missing_signal")).unwrap_or(Value::Null);
-    receipt(command, envelope, ok, changed, signal, legacy_receipt, redactor, true)
+    let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let changed = result.get("changed").cloned().unwrap_or_else(|| Value::Bool(ok && command != "export"));
+    let signal = result.as_object_mut().and_then(|fields| fields.remove("first_missing_signal")).unwrap_or(Value::Null);
+    receipt(command, envelope, ok, changed, signal, result, redactor, true)
 }

@@ -896,8 +896,7 @@ fn parse_newkey_stdin(input: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((username, &input[..password_end]))
 }
 
-fn native_newkey_stdin(paths: &Paths, service: &str, replace: bool) -> Result<Value> {
-    validate_service(service, true)?;
+fn read_credential_stdin() -> Result<Zeroizing<Vec<u8>>> {
     let mut input = Zeroizing::new(Vec::with_capacity(MAX_NEWKEY_STDIN + 1));
     std::io::stdin()
         .lock()
@@ -907,6 +906,30 @@ fn native_newkey_stdin(paths: &Paths, service: &str, replace: bool) -> Result<Va
     if input.len() > MAX_NEWKEY_STDIN {
         return Err(KeymanError::Input("invalid credential input"));
     }
+    Ok(input)
+}
+
+pub(crate) fn native_init_suite(paths: &Paths, password: &[u8]) -> Result<Value> {
+    validate_newkey_stdin_field(password)?;
+    let _vault_lock = exchange::vault_lock(paths)?;
+    let skeleton = paths.read_skeleton()?;
+    let content = format_credentials(b"service_suite", password)?;
+    let encrypted = encrypt_blob_v2(&skeleton, &content)?;
+    let target = paths.checked_key_path("service_suite")?;
+    write_new_exclusive(&target, &encrypted, "service suite key already exists")?;
+    exchange::invalidate(paths, "service_suite")?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "operation": "init-suite",
+        "service": "service_suite",
+        "schema_version": "v2",
+        "secret_free": true,
+    }))
+}
+
+fn native_newkey_stdin(paths: &Paths, service: &str, replace: bool) -> Result<Value> {
+    validate_service(service, true)?;
+    let input = read_credential_stdin()?;
     let (username, password) = parse_newkey_stdin(&input)?;
     let result = native_newkey_content(paths, service, &input, replace)?;
     // Preserve raw credential bytes in storage; register any alternate JSON rendering.
@@ -2017,7 +2040,7 @@ fn print_help(verb: &str) -> bool {
         let first_target = required.and_then(|v| v.first()).and_then(Value::as_str).unwrap_or("target");
         let example = match command {
             "newkey" => format!("keyman {command} <{first_target}> --stdin"),
-            "rotate-suite" => format!("keyman {command} --stdin"),
+            "init-suite" | "rotate-suite" => format!("keyman {command} --stdin"),
             "upgrade-schema" => format!("keyman {command} --planned"),
             "admin-password" => format!("keyman {command} < payload.json"),
             "update-luks" | "update-transmission" => "keyman alkahest < envelope.json".into(),
@@ -2066,6 +2089,31 @@ fn print_help(verb: &str) -> bool {
 fn usage_refusal(operation: &str, token: &str, options: Vec<&str>, next: String) -> Result<()> {
     println!("{}", serde_json::json!({"ok": false, "line": "declared", "operation": operation, "offending_token": token, "valid_options": options, "next_commands": [next]}));
     Err(KeymanError::CrownExit(2))
+}
+
+fn run_init_suite_cli(args: &[String]) -> Result<()> {
+    if !matches!(args, [mode] if mode == "--stdin") {
+        return usage_refusal(
+            "init-suite", "<redacted-secret-arg>", vec!["--stdin"],
+            "keyman init-suite --help".into(),
+        );
+    }
+    let paths = Paths::from_environment()?;
+    let input = read_credential_stdin()?;
+    let (username, password) = parse_newkey_stdin(&input)?;
+    if username != b"service_suite" {
+        return Err(KeymanError::Input("invalid credential input"));
+    }
+    let receipt = native_init_suite(&paths, password)?;
+    let rendered_password = match String::from_utf8_lossy(password) {
+        std::borrow::Cow::Owned(text) => Zeroizing::new(text),
+        std::borrow::Cow::Borrowed(_) => Zeroizing::new(String::new()),
+    };
+    emit_receipt(alkahest::wrap_cli_receipt(
+        "init-suite", receipt, serde_json::json!({}),
+        alkahest::Redactor::from_secrets(&[password, rendered_password.as_bytes()]),
+    ));
+    Ok(())
 }
 
 fn run_newkey_cli(args: &[String]) -> Result<()> {
@@ -2167,7 +2215,7 @@ fn run(args: &mut [String]) -> Result<()> {
         }
         return usage_refusal("help", &args[1], root_options(), "keyman --help".into());
     }
-    if (args.len() == 2 || !matches!(args[0].as_str(), "newkey" | "rotate-suite"))
+    if (args.len() == 2 || !matches!(args[0].as_str(), "init-suite" | "newkey" | "rotate-suite"))
         && args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
         if print_help(&args[0]) {
             return Ok(());
@@ -2246,6 +2294,9 @@ fn run(args: &mut [String]) -> Result<()> {
     };
     if let Some(options) = refusal_options {
         return usage_refusal(&args[0], "<redacted-secret-arg>", options, format!("keyman {} --help", args[0]));
+    }
+    if args[0] == "init-suite" {
+        return run_init_suite_cli(&args[1..]);
     }
     if args[0] == "newkey" {
         return run_newkey_cli(&args[1..]);
