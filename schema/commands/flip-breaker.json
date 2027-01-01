@@ -1,0 +1,44 @@
+{
+  "schema": "keyman.command.v1",
+  "path": "commands/flip-breaker",
+  "command": "flip-breaker",
+  "group": "crown",
+  "cli_tokens": [
+    "flip-breaker"
+  ],
+  "mutation_allowed": true,
+  "flags": {
+    "required": [
+      "owner_password",
+      "confirm_evict_factory_skeleton_key"
+    ],
+    "fields": {
+      "owner_password": {
+        "type": "string",
+        "secret": true
+      },
+      "confirm_evict_factory_skeleton_key": {
+        "type": "boolean"
+      },
+      "planned": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": false
+      }
+    }
+  },
+  "returns": {
+    "receipt_schema": "keyman.receipt.v1"
+  },
+  "six_lines": {
+    "declared": "Caller declares flip-breaker with keyman.command.v1 and commands/flip-breaker, supplying the owner password through protected input and an explicit confirmation.",
+    "admitted": "keyman alkahest admits keyman.command.v1 and resolves the command through the cooked-in schema while preserving authority and custody rules.",
+    "struck": "With confirm_evict_factory_skeleton_key set to true, rotate ownership credentials atomically, verifying the owner's passphrase unlocks LUKS slot 2 before evicting the factory Skeleton Key from slot 0 and preserving slot 1.",
+    "done": "The native operation completes or reports its failure; a slot 2 mismatch leaves slot 0 untouched, and no secret is included in the result.",
+    "received": "keyman alkahest emits the outcome as a secret-free keyman.receipt.v1.",
+    "home": "The caller reads the secret-free keyman.receipt.v1 for flip-breaker."
+  },
+  "cli_tokens_scope": "Fixed argv tokens after the executable name; operands and flags are declared separately."
+}

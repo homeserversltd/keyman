@@ -70,6 +70,12 @@
       "command": "admin-password"
     },
     {
+      "id": "commands/flip-breaker",
+      "path": "commands/flip-breaker.json",
+      "kind": "command",
+      "command": "flip-breaker"
+    },
+    {
       "id": "commands/update-luks",
       "path": "commands/update-luks.json",
       "kind": "command",
