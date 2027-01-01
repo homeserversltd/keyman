@@ -1,5 +1,5 @@
 use crate::{
-    decrypt_blob, decrypt_service_key, extract_quoted_field, format_credentials,
+    decrypt_blob, decrypt_service_key, encrypt_blob_v2, extract_quoted_field, format_credentials,
     native_newkey, read_regular_file, secure_remove_if_identity,
     write_atomic, Paths, SecretJson, SecretMemfd,
 };
@@ -23,7 +23,7 @@ const VAULT_KEY_PATH: &str = "root/key/vault.key";
 pub(crate) fn is_verb(value: &str) -> bool {
     matches!(
         value,
-        "key-status" | "create-key" | "update-key" | "admin-password"
+        "key-status" | "create-key" | "update-key" | "admin-password" | "flip-breaker"
     )
 }
 
@@ -45,6 +45,17 @@ pub(crate) fn run(args: &[String]) -> i32 {
         "admin-password" => {
             target = json!({});
             admin_password(args, &mut secrets)
+        }
+        "flip-breaker" => {
+            target = json!({});
+            match read_secret_document() {
+                Ok(document) => {
+                    let result = run_flip_breaker(object(&document));
+                    secrets = Some(document);
+                    result
+                }
+                Err(signal) => BreakerState::default().finish(false, Err(signal)),
+            }
         }
         _ => failure_receipt(
             "unknown",
@@ -1063,11 +1074,24 @@ fn kill_slot(
     authorization: &[u8],
     authorization_file: Option<&Path>,
 ) -> std::result::Result<bool, &'static str> {
+    kill_slot_with_policy(device, slot, authorization, authorization_file, false)
+}
+
+fn kill_slot_with_policy(
+    device: &Device,
+    slot: u8,
+    authorization: &[u8],
+    authorization_file: Option<&Path>,
+    verify_authorization: bool,
+) -> std::result::Result<bool, &'static str> {
     if slot == 1 {
         return Err("keyman-vault-birth-slot-protected");
     }
     let mut command = Command::new("cryptsetup");
     command.args(["luksKillSlot"]);
+    if verify_authorization {
+        command.arg("--verify-passphrase");
+    }
     match authorization_file {
         Some(path) => {
             command.args(["--key-file"]).arg(path);
@@ -2225,7 +2249,7 @@ fn find_executable(name: &str) -> Option<PathBuf> {
         })
 }
 
-fn run_chpasswd(paths: &Paths, password: &str) -> bool {
+fn run_chpasswd(paths: &Paths, username: &str, password: &str) -> bool {
     let Some(program) = find_executable("chpasswd") else {
         return false;
     };
@@ -2236,8 +2260,9 @@ fn run_chpasswd(paths: &Paths, password: &str) -> bool {
             .arg(&paths.root)
             .args(["--crypt-method", "SHA512"]);
     }
-    let mut input = Zeroizing::new(Vec::with_capacity(password.len() + 7));
-    input.extend_from_slice(b"owner:");
+    let mut input = Zeroizing::new(Vec::with_capacity(username.len() + password.len() + 2));
+    input.extend_from_slice(username.as_bytes());
+    input.push(b':');
     input.extend_from_slice(password.as_bytes());
     input.push(b'\n');
     secret_command(&mut command, &input, "keyman-owner-password-command-failed").unwrap_or(false)
@@ -2563,6 +2588,258 @@ fn observe_vault_slot2(paths: &Paths) -> Result<Option<(Device, LuksSnapshot)>, 
         .filter(|snapshot| snapshot.total == 32)
         .ok_or(VAULT_SLOT2_UPDATE_FAILED)?;
     Ok(Some((device, snapshot)))
+}
+
+const BREAKER_SKELETON: &str = "root/key/skeleton.key";
+const BREAKER_SUITE: &str = "vault/.keys/service_suite.key";
+const BREAKER_SLOT2: &str = "keyman-breaker-slot2-not-verified";
+const BREAKER_SLOT0: &str = "keyman-breaker-slot0-eviction-failed";
+
+#[derive(Default)]
+struct BreakerState {
+    suite_verified: bool,
+    slot2_verified: bool,
+    skeleton_rotated: bool,
+    service_suite_rewrapped: bool,
+    root_rotated: bool,
+    root_failed: bool,
+    rollback: Option<bool>,
+    slot0_eviction: Option<&'static str>,
+}
+
+impl BreakerState {
+    fn finish(self, planned: bool, result: Result<(), &'static str>) -> Value {
+        let verified = |value| if value { "verified" } else { "not_verified" };
+        let rotation = |value| {
+            if let Some(complete) = self.rollback {
+                if complete { "rolled_back" } else { "rollback_incomplete" }
+            } else if value {
+                "updated"
+            } else if planned && result.is_ok() {
+                "planned"
+            } else {
+                "not_attempted"
+            }
+        };
+        let root = if self.root_rotated {
+            "updated"
+        } else if self.root_failed {
+            "failed"
+        } else if planned && result.is_ok() {
+            "planned"
+        } else {
+            "not_attempted"
+        };
+        let slot0 = self.slot0_eviction.unwrap_or("not_attempted");
+        let details = json!({
+            "slot2_verified": self.slot2_verified,
+            "skeleton_rotated": self.skeleton_rotated,
+            "service_suite_rewrapped": self.service_suite_rewrapped,
+            "root_rotated": self.root_rotated,
+            "slot0_eviction": slot0,
+            "rollback_attempted": self.rollback.is_some(),
+            "rollback_complete": self.rollback,
+            "steps": [
+                {"step": "verify-suite", "status": verified(self.suite_verified)},
+                {"step": "verify-slot2", "status": if slot0 == "absent" { "absent" } else { verified(self.slot2_verified) }},
+                {"step": "rewrap-service-suite", "status": rotation(self.service_suite_rewrapped)},
+                {"step": "rotate-skeleton", "status": rotation(self.skeleton_rotated)},
+                {"step": "rotate-root", "status": root},
+                {"step": "evict-slot0", "status": slot0},
+            ],
+        });
+        let changed = self.root_rotated || self.rollback == Some(false);
+        match result {
+            Ok(()) => success_receipt("flip-breaker", planned, changed, details),
+            Err(signal) => failure_receipt("flip-breaker", planned, changed, signal, details),
+        }
+    }
+}
+
+struct BreakerKeys {
+    skeleton: Zeroizing<Vec<u8>>,
+    suite: Vec<u8>,
+    plaintext: Zeroizing<Vec<u8>>,
+}
+
+impl BreakerKeys {
+    fn verified(paths: &Paths, owner: &[u8]) -> Result<Self, &'static str> {
+        let skeleton = paths.read_skeleton_raw().map_err(|_| "keyman-service-suite-unavailable")?;
+        let key = Paths::skeleton_key_bytes(&skeleton).map_err(|_| "keyman-service-suite-invalid")?;
+        let suite = paths.read_key("service_suite").map_err(|_| "keyman-service-suite-unavailable")?;
+        let plaintext = decrypt_blob(key, &suite).map_err(|_| "keyman-service-suite-invalid")?;
+        let stored = extract_quoted_field(&plaintext, b"password=")
+            .map_err(|_| "keyman-service-suite-invalid")?;
+        if !constant_time_equal(&stored, owner) {
+            return Err("keyman-owner-password-invalid");
+        }
+        if constant_time_equal(key, owner) {
+            return Err("keyman-breaker-owner-password-matches-skeleton");
+        }
+        Ok(Self { skeleton, suite, plaintext })
+    }
+
+    fn restore(&self, paths: &Paths, skeleton_path: &Path, suite_path: &Path) -> bool {
+        // Try both even if either restore fails. Read raw bytes back, including any
+        // legacy newline on the skeleton file; renamed files alone prove nothing.
+        let skeleton_restored = write_atomic(skeleton_path, &self.skeleton).is_ok();
+        let suite_restored = write_atomic(suite_path, &self.suite).is_ok();
+        let skeleton_matches = paths.read_skeleton_raw()
+            .is_ok_and(|raw| constant_time_equal(&raw, &self.skeleton));
+        let suite_matches = paths.read_key("service_suite").is_ok_and(|raw| raw == self.suite);
+        skeleton_restored && suite_restored && skeleton_matches && suite_matches
+    }
+}
+
+fn breaker_vault(paths: &Paths, owner: &[u8]) -> Result<Option<(Device, LuksSnapshot)>, &'static str> {
+    match observe_vault_slot2(paths).map_err(|_| "keyman-breaker-vault-observation-failed")? {
+        None if paths.rooted => Ok(None),
+        None => Err("keyman-breaker-vault-required"),
+        Some((device, snapshot)) => {
+            if !snapshot.enabled.contains(&2)
+                || test_auth_passphrase(&device, owner, None, Some(2)) != Ok(true)
+            {
+                return Err(BREAKER_SLOT2);
+            }
+            Ok(Some((device, snapshot)))
+        }
+    }
+}
+
+fn breaker_random_index(bound: usize) -> Result<usize, &'static str> {
+    let limit = 256 - 256 % bound;
+    let mut byte = Zeroizing::new([0u8]);
+    loop {
+        getrandom::getrandom(&mut *byte).map_err(|_| "keyman-breaker-skeleton-generation-failed")?;
+        if usize::from(byte[0]) < limit {
+            return Ok(usize::from(byte[0]) % bound);
+        }
+    }
+}
+
+fn breaker_skeleton(current: &[u8], owner: &[u8]) -> Result<Zeroizing<[u8; 16]>, &'static str> {
+    const GROUPS: [&[u8]; 4] = [b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz", b"0123456789", b"-._~"];
+    const ALL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+    let mut key = Zeroizing::new([0; 16]);
+    loop {
+        for (offset, byte) in key.iter_mut().enumerate() {
+            let alphabet = GROUPS.get(offset).copied().unwrap_or(ALL);
+            *byte = alphabet[breaker_random_index(alphabet.len())?];
+        }
+        for offset in (1..key.len()).rev() {
+            key.swap(offset, breaker_random_index(offset + 1)?);
+        }
+        if !GROUPS[3].contains(&key[0])
+            && !constant_time_equal(&*key, current)
+            && !constant_time_equal(&*key, owner)
+        {
+            return Ok(key);
+        }
+    }
+}
+
+fn breaker_evict_slot0(device: &Device, snapshot: &LuksSnapshot, owner: &[u8]) -> bool {
+    test_auth_passphrase(device, owner, None, Some(2)) == Ok(true)
+        && kill_slot_with_policy(device, 0, owner, None, true) == Ok(true)
+        && inspect_luks(device).is_ok_and(|observed| {
+            observed.is_some_and(|after| {
+                after.total == 32
+                    && !after.enabled.contains(&0)
+                    && after.enabled.contains(&2)
+                    && (!snapshot.enabled.contains(&1) || after.enabled.contains(&1))
+            })
+        })
+        && test_auth_passphrase(device, owner, None, Some(2)) == Ok(true)
+}
+
+fn flip_breaker_operation(paths: &Paths, owner: &str, planned: bool, state: &mut BreakerState) -> Result<(), &'static str> {
+    let owner_bytes = owner.as_bytes();
+    BreakerKeys::verified(paths, owner_bytes)?;
+    state.suite_verified = true;
+    let vault = breaker_vault(paths, owner_bytes)?;
+    state.slot2_verified = vault.is_some();
+    if planned {
+        state.slot0_eviction = Some(match vault {
+            None => "absent",
+            Some((_, ref snapshot)) if !snapshot.enabled.contains(&0) => "already_evicted",
+            Some(_) => "planned",
+        });
+        return Ok(());
+    }
+
+    let _guard = crate::exchange::vault_lock(paths).map_err(|_| "keyman-vault-lock-unavailable")?;
+    // Use only the snapshots observed after winning the shared writer lock.
+    state.suite_verified = false;
+    state.slot2_verified = false;
+    let baseline = BreakerKeys::verified(paths, owner_bytes)?;
+    state.suite_verified = true;
+    let vault = breaker_vault(paths, owner_bytes)?;
+    state.slot2_verified = vault.is_some();
+    let skeleton_path = paths.check_fixed_parent(BREAKER_SKELETON)
+        .map_err(|_| "keyman-breaker-key-write-failed")?;
+    let suite_path = paths.check_fixed_parent(BREAKER_SUITE)
+        .map_err(|_| "keyman-breaker-key-write-failed")?;
+    let current = Paths::skeleton_key_bytes(&baseline.skeleton).map_err(|_| "keyman-service-suite-invalid")?;
+    let new = breaker_skeleton(current, owner_bytes)?;
+    let wrapped = encrypt_blob_v2(&*new, &baseline.plaintext)
+        .map_err(|_| "keyman-breaker-suite-encryption-failed")?;
+
+    let result = (|| {
+        write_atomic(&suite_path, &wrapped).map_err(|_| "keyman-breaker-key-write-failed")?;
+        write_atomic(&skeleton_path, &*new).map_err(|_| "keyman-breaker-key-write-failed")?;
+        let readback = paths.read_skeleton().map_err(|_| "keyman-breaker-key-readback-failed")?;
+        let bytes = paths.read_key("service_suite").map_err(|_| "keyman-breaker-key-readback-failed")?;
+        if !constant_time_equal(&readback, &*new) || bytes != wrapped {
+            return Err("keyman-breaker-key-readback-failed");
+        }
+        let plaintext = decrypt_blob(&readback, &bytes).map_err(|_| "keyman-breaker-key-readback-failed")?;
+        if !constant_time_equal(&plaintext, &baseline.plaintext) {
+            return Err("keyman-breaker-key-readback-failed");
+        }
+        if !run_chpasswd(paths, "root", owner) {
+            state.root_failed = true;
+            return Err("keyman-root-password-update-failed");
+        }
+        state.root_rotated = true;
+        state.slot0_eviction = Some(match vault {
+            None => "absent",
+            Some((_, ref snapshot)) if !snapshot.enabled.contains(&0) => "already_evicted",
+            Some((ref device, ref snapshot)) if breaker_evict_slot0(device, snapshot, owner_bytes) => "evicted",
+            Some(_) => {
+                state.slot0_eviction = Some("failed");
+                state.slot2_verified = false;
+                return Err(BREAKER_SLOT0);
+            }
+        });
+        Ok(())
+    })();
+    if result.is_err() {
+        state.rollback = Some(baseline.restore(paths, &skeleton_path, &suite_path));
+    } else {
+        state.skeleton_rotated = true;
+        state.service_suite_rewrapped = true;
+    }
+    result
+}
+
+pub(crate) fn run_flip_breaker(flags: &Map<String, Value>) -> Value {
+    let mut state = BreakerState::default();
+    let planned = match planned_field(flags) {
+        Ok(planned) => planned,
+        Err(signal) => return state.finish(false, Err(signal)),
+    };
+    let result = (|| {
+        if flags.get("confirm_evict_factory_skeleton_key").and_then(Value::as_bool) != Some(true) {
+            return Err("keyman-breaker-confirmation-required");
+        }
+        let owner = secret_field(flags, "owner_password", "keyman-owner-password-invalid")?;
+        validate_secret(&owner, "keyman-owner-password-invalid")?;
+        if find_executable("chpasswd").is_none() {
+            return Err("keyman-chpasswd-unavailable");
+        }
+        flip_breaker_operation(&paths()?, &owner, planned, &mut state)
+    })();
+    state.finish(planned, result)
 }
 
 fn update_vault_slot2(paths: &Paths, old: &[u8], new: &[u8]) -> Result<&'static str, &'static str> {
@@ -3005,7 +3282,7 @@ fn admin_password_operation(paths: &Paths, old: &str, new: &str, planned: bool) 
             }),
         );
     }
-    if !run_chpasswd(paths, new) {
+    if !run_chpasswd(paths, "owner", new) {
         let restored = restore_updates(&updates, updates.len());
         let status = if restored {
             "rolled_back"

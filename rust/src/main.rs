@@ -214,13 +214,20 @@ impl Paths {
     }
 
     pub(crate) fn read_skeleton(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let relative = "root/key/skeleton.key";
-        let path = self.check_fixed_parent(relative)?;
-        let bytes = Zeroizing::new(read_regular_file(
+        let bytes = self.read_skeleton_raw()?;
+        Ok(Zeroizing::new(Self::skeleton_key_bytes(&bytes)?.to_vec()))
+    }
+
+    fn read_skeleton_raw(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let path = self.check_fixed_parent("root/key/skeleton.key")?;
+        Ok(Zeroizing::new(read_regular_file(
             &path,
             MAX_ENCRYPTED_FILE,
             "cannot read skeleton key",
-        )?);
+        )?))
+    }
+
+    fn skeleton_key_bytes(bytes: &[u8]) -> Result<&[u8]> {
         let end = bytes
             .iter()
             .position(|byte| *byte == b'\n')
@@ -228,7 +235,7 @@ impl Paths {
         if end > MAX_FIELD_VALUE || bytes[..end].contains(&0) {
             return Err(KeymanError::Crypto);
         }
-        Ok(Zeroizing::new(bytes[..end].to_vec()))
+        Ok(&bytes[..end])
     }
 
     pub(crate) fn read_key(&self, service: &str) -> Result<Vec<u8>> {
@@ -1657,7 +1664,7 @@ fn print_help(verb: &str) -> bool {
         let example = match command {
             "newkey" => format!("keyman {command} <{first_target}> --stdin"),
             "init-suite" | "rotate-suite" => format!("keyman {command} --stdin"),
-            "admin-password" => format!("keyman {command} < payload.json"),
+            "admin-password" | "flip-breaker" => format!("keyman {command} < payload.json"),
             "update-luks" | "update-transmission" => "keyman alkahest < envelope.json".into(),
             "export" | "delete" => format!("keyman {command} <{first_target}>"),
             "key-status" => format!("keyman {command}"),
@@ -1826,8 +1833,9 @@ fn run(args: &mut [String]) -> Result<()> {
             return usage_refusal(&args[0], token, expected.to_vec(), format!("keyman {} --help", args[0]));
         }
     }
-    if args[0] == "admin-password" && args.len() != 1 {
-        return usage_refusal("admin-password", "<redacted-secret-arg>", vec!["< payload.json"], "keyman admin-password --help".into());
+    if matches!(args[0].as_str(), "admin-password" | "flip-breaker") && args.len() != 1 {
+        let command = &args[0];
+        return usage_refusal(command, "<redacted-secret-arg>", vec!["< payload.json"], format!("keyman {command} --help"));
     }
     if args[0] == "rotate-suite" && (args.len() != 2 || args[1] != "--stdin") {
         return usage_refusal("rotate-suite", "<redacted-secret-arg>", vec!["--stdin"], "keyman rotate-suite --help".into());

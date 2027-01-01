@@ -280,6 +280,7 @@ fn dispatch(input: &Value, command: &str, flags: Option<&Map<String, Value>>) ->
         "create-key" => Some(crate::crown::run_create_key(required("scope"), required("strategy"), flags)),
         "update-key" => Some(crate::crown::run_update_key(required("device"), required("strategy"), flags)),
         "admin-password" => Some(crate::crown::run_admin_password(flags)),
+        "flip-breaker" => Some(crate::crown::run_flip_breaker(flags)),
         _ => None,
     };
     if let Some(result) = crown.as_mut().and_then(Value::as_object_mut) {
