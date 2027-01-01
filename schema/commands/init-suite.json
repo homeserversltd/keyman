@@ -1,0 +1,33 @@
+{
+  "schema": "keyman.command.v1",
+  "path": "commands/init-suite",
+  "command": "init-suite",
+  "group": "vault",
+  "cli_tokens": [
+    "init-suite"
+  ],
+  "mutation_allowed": true,
+  "flags": {
+    "required": [
+      "password"
+    ],
+    "fields": {
+      "password": {
+        "type": "string",
+        "secret": true
+      }
+    }
+  },
+  "returns": {
+    "receipt_schema": "keyman.receipt.v1"
+  },
+  "six_lines": {
+    "declared": "Caller declares init-suite with keyman.command.v1 and commands/init-suite.",
+    "admitted": "keyman alkahest admits keyman.command.v1 and resolves the command through the cooked-in schema while preserving authority and custody rules.",
+    "struck": "The native operation exclusively creates /vault/.keys/service_suite.key in V2 (Argon2id and AES-256-GCM); it never replaces an existing suite key.",
+    "done": "The native operation reports creation or failure, refusing if the suite key already exists; no secret is included in the result. Existing suites belong to rotate-suite.",
+    "received": "keyman alkahest emits the outcome as a secret-free keyman.receipt.v1.",
+    "home": "The caller reads the secret-free keyman.receipt.v1 for init-suite."
+  },
+  "cli_tokens_scope": "Fixed argv tokens after the executable name; operands and flags are declared separately."
+}

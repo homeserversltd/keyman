@@ -22,6 +22,12 @@
       "command": "newkey"
     },
     {
+      "id": "commands/init-suite",
+      "path": "commands/init-suite.json",
+      "kind": "command",
+      "command": "init-suite"
+    },
+    {
       "id": "commands/export",
       "path": "commands/export.json",
       "kind": "command",
