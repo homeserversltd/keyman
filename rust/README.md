@@ -10,7 +10,7 @@ argument it lists the index. `keyman alkahest` reads one `keyman.command.v1`
 JSON envelope from stdin and returns a secret-free `keyman.receipt.v1` on
 stdout. Supply secrets only in declared secret flags: their values and any
 colliding envelope values are redacted, taking precedence over preserving
-unknown fields. All eleven command seats use the canonical `keyman.receipt.v1`
+unknown fields. All twelve command seats use the canonical `keyman.receipt.v1`
 shape: `envelope`, `observed`, `could_change_to`, `attempt`, and `final_receipt`,
 with `first_missing_signal` on refusal and command-specific facts in `payload`.
 
@@ -21,6 +21,7 @@ keyman init-suite --stdin
 keyman newkey --stdin SERVICE
 keyman newkey --stdin SERVICE --replace
 keyman export SERVICE
+keyman delete SERVICE
 keyman rotate-suite --stdin
 ```
 
@@ -59,6 +60,7 @@ keyman key-status [--device /dev/path]
 keyman create-key --target <vault|external|both> --strategy <safe_rotation|replace_primary|flexible_addition>
 keyman update-key --device /dev/path --strategy <safe_rotation|replace_primary|flexible_addition>
 keyman admin-password
+keyman flip-breaker
 ```
 
 `key-status` takes no secret input. The other commands in this section read exactly one JSON object from stdin, not passwords from command-line arguments. Inputs reject empty values, NUL, CR, newline, double quote, or values longer than 511 bytes to preserve Keyman’s existing quoted credential-file format. Unknown JSON fields are ignored and zeroized with the parsed document. The optional `planned` field defaults to false when absent or null; a non-boolean non-null value is refused. Illustrative payload shapes use placeholders only and are not runnable credentials:
@@ -67,6 +69,7 @@ keyman admin-password
 {"password":"<new password>","old_vault_password":"<current vault password>","old_device_passwords":{"/dev/nas-device":"<current drive password>"},"planned":true}
 {"current_password":"<current password supplied through protected stdin>","planned":true}
 {"old_password":"<old password supplied through protected stdin>","new_password":"<new password supplied through protected stdin>","planned":true}
+{"owner_password":"<owner password supplied through protected stdin>","confirm_evict_factory_skeleton_key":true,"planned":true}
 ```
 
 For `create-key`, send `old_vault_password` for `vault` or `both`, and `old_device_passwords` for `external` or `both`. Use each eligible mounted NAS drive's logical backing `/dev/...` path (the `device` in `key-status` for that drive) as its map key. Apply and planned requests verify the current passwords for all selected devices before any slot change or `nas.key` rewrite. A missing password refuses `keyman-current-password-required`; an invalid vault or drive password refuses `keyman-vault-password-invalid` or `keyman-device-password-invalid`, respectively. A missing or unaccepted password for a discovered drive names that drive in `details.device`.
@@ -83,7 +86,7 @@ Each Crown command emits one `keyman.receipt.v1` JSON object. Direct CLI receipt
 
 For an apply with `--target external` or `--target both`, `create-key` uses the same dedicated exchange lock and temporary exchange as `export`. It reads its own short-lived export and removes that file without disturbing other exchange files; the shared cleaner handles any active cleanup window. No exchange is created for a planned request.
 
-`admin-password` compares `old_password` in process with the service-suite credential, then re-encrypts the service records without changing their contents and rewrites `service_suite.key`. It updates only the Unix `owner` password and, when `smbpasswd` exists, the Samba `owner` password. Planned and apply receipts include an ordered, secret-free `details.steps` list naming each rewrapped service (never its value), the suite rewrite, owner password action, Samba presence/result, eligible service restarts or rooted-isolation skips, and rollback outcomes. If `chpasswd` fails, original encrypted key bytes are restored from in-memory buffers; incomplete rollback is reported. Restart failures for `ssh.service`, `sshd.service`, or `smbd.service` are reported but are not password-update failures. Root credentials, PINs, PAM files, and human identity keys are outside this operation.
+`admin-password` compares `old_password` in process with the service-suite credential, then re-encrypts the service records without changing their contents and rewrites `service_suite.key`. It updates the Unix `owner` password and attempts to update the vault's LUKS2 slot 2 (`vault_slot2`), Sunshine credentials in `sunshine_state.json` when present, the Samba `owner` password when `smbpasswd` is available, and the `hermes-dashboard` password when supported. After a successful Sunshine or dashboard update on a live host, it attempts to restart `sunshine@screen.service` or `hermes-dashboard.service`, respectively. Planned and apply receipts include an ordered, secret-free `details.steps` list covering service rewraps, the suite rewrite, credential actions, eligible restarts or rooted-isolation skips, and rollback outcomes. If `chpasswd` fails, Keyman attempts to restore the original encrypted key bytes from in-memory buffers and reports any incomplete rollback. Restart failures are reported separately from credential-update failures. Root credentials, PINs, PAM files, and human identity keys are outside this operation.
 
 ## Scratch root
 

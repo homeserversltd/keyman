@@ -113,10 +113,6 @@ impl Paths {
         self.vault().join("service_suite.key")
     }
 
-    fn exchange(&self) -> PathBuf {
-        self.fixed("mnt/keyexchange")
-    }
-
     pub(crate) fn ensure_directories(&self, relative: &str) -> Result<PathBuf> {
         let rel = Path::new(relative);
         if rel.is_absolute()
@@ -154,28 +150,6 @@ impl Paths {
         self.ensure_directories("root/key")?;
         self.ensure_directories("vault/.keys")?;
         Ok(())
-    }
-
-    fn ensure_exchange_directory(&self) -> Result<PathBuf> {
-        self.ensure_directories("mnt/keyexchange")
-    }
-
-    fn exchange_directory(&self) -> Result<PathBuf> {
-        if self.rooted {
-            return self.ensure_exchange_directory();
-        }
-        if !exchange_tmpfs_is_mounted() {
-            return Err(KeymanError::Io(
-                "required key-exchange tmpfs is not mounted",
-            ));
-        }
-        let path = self.exchange();
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|_| KeymanError::Io("cannot inspect key-exchange directory"))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(KeymanError::Io("key-exchange path is not a directory"));
-        }
-        Ok(path)
     }
 
     pub(crate) fn check_fixed_parent(&self, relative: &str) -> Result<PathBuf> {
@@ -252,19 +226,6 @@ impl Paths {
 
 fn io_error(message: &'static str) -> KeymanError {
     KeymanError::Io(message)
-}
-
-fn exchange_tmpfs_is_mounted() -> bool {
-    let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    mounts.lines().any(|line| {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let Some(separator) = fields.iter().position(|field| *field == "-") else {
-            return false;
-        };
-        fields.get(4) == Some(&"/mnt/keyexchange") && fields.get(separator + 1) == Some(&"tmpfs")
-    })
 }
 
 pub(crate) fn read_regular_file(path: &Path, limit: u64, message: &'static str) -> Result<Vec<u8>> {
@@ -461,7 +422,7 @@ pub(crate) fn encrypt_blob_v2(password: &[u8], plaintext: &[u8]) -> Result<Vec<u
     Ok(output)
 }
 
-fn decrypt_blob_v2(password: &[u8], encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn decrypt_blob(password: &[u8], encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     if encrypted.len() < 64 || encrypted.len() > MAX_ENCRYPTED_FILE as usize {
         return Err(KeymanError::Crypto);
     }
@@ -473,10 +434,6 @@ fn decrypt_blob_v2(password: &[u8], encrypted: &[u8]) -> Result<Zeroizing<Vec<u8
     cipher.decrypt_in_place(&nonce, header, &mut *body)
         .map_err(|_| KeymanError::Crypto)?;
     Ok(body)
-}
-
-pub(crate) fn decrypt_blob(password: &[u8], encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    decrypt_blob_v2(password, encrypted)
 }
 
 fn validate_service(service: &str, reserve_suite: bool) -> Result<()> {
@@ -772,16 +729,6 @@ pub(crate) fn secure_remove_if_identity(path: &Path, device: u64, inode: u64) ->
     }
     fs::remove_file(path).map_err(|_| KeymanError::Io("cannot remove export file"))?;
     Ok(true)
-}
-
-pub(crate) fn native_export_to_directory(
-    paths: &Paths,
-    service: &str,
-    exchange: &Path,
-) -> Result<(PathBuf, u64, u64)> {
-    validate_service(service, false)?;
-    let plaintext = decrypt_service_key(paths, service)?;
-    native_write_export_to_directory(service, &plaintext, exchange)
 }
 
 pub(crate) fn native_write_export_to_directory(
